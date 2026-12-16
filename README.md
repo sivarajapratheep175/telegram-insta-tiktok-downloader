@@ -1,0 +1,43 @@
+# Telegram Instagram & TikTok Downloader
+
+A Telegram bot that downloads public Instagram posts/reels and TikTok videos using `yt-dlp`.
+
+## Setup
+
+1. Install Python 3.10 or newer.
+2. Install dependencies:
+
+   ```powershell
+   python -m pip install -r requirements.txt
+   ```
+
+3. Create `.env` in the project directory:
+
+   ```text
+   BOT_TOKEN=your_telegram_bot_token
+   ```
+
+   If a platform asks the downloader to sign in, you can also add the path to
+   an exported Netscape-format cookies file. Do not commit that file.
+
+   ```text
+   COOKIEFILE=C:\path\to\cookies.txt
+   ```
+
+4. Run:
+
+   ```powershell
+   python bot.py
+   ```
+
+## Usage
+
+- `/start` - Show the welcome message
+- `/help` - Show usage details
+- `/quality` - Choose 360p, 720p, 1080p, or best available
+- `/language` - Switch between Tamil and English
+- `/history` - View recent download results
+- Send a public Instagram or TikTok URL
+- Up to 5 URLs can be processed in one message
+
+The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3`. Telegram limits bot uploads to 49 MB per file. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
