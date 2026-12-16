@@ -45,7 +45,7 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
    The bot sends a lightweight ping every 10 minutes. If `SELF_PING_URL` is not
    set, it performs a lightweight Telegram `getMe` request instead.
 
-   Installing `ffmpeg` is recommended for merging separate video and audio streams.
+   `imageio-ffmpeg` is installed from `requirements.txt` and supplies FFmpeg for merging separate video and audio streams.
 
 4. Run:
 

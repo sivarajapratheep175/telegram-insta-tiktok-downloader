@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
+import imageio_ffmpeg
 from dotenv import load_dotenv
 from telegram import (
     Update,
@@ -50,6 +51,7 @@ ALLOWED_USER_IDS = {
     if value.strip().isdigit()
 }
 HISTORY_DB = Path(__file__).with_name("bot_history.sqlite3")
+FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
 
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 recent_user_requests = {}
@@ -294,6 +296,7 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
         "format": quality_format,
         "format_sort": ["res"] if quality == "best" else [f"res:{quality}", "res"],
+        "ffmpeg_location": FFMPEG_EXECUTABLE,
         "merge_output_format": "mp4",
         "max_filesize": MAX_FILE_SIZE,
         # Instagram carousels are returned by yt-dlp as playlists.
@@ -853,6 +856,10 @@ def main():
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("telegram").setLevel(logging.INFO)
     init_database()
+    logger.info(
+        "Using FFmpeg %s",
+        imageio_ffmpeg.get_ffmpeg_version(),
+    )
 
     app = (
         ApplicationBuilder()
