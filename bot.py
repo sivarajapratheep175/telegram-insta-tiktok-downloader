@@ -7,6 +7,10 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import urllib.request
+import urllib.error
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse
@@ -33,6 +37,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 COOKIEFILE = os.getenv("COOKIEFILE", "").strip()
+SELF_PING_URL = os.getenv("SELF_PING_URL", "").strip()
 MAX_FILE_SIZE = 49 * 1024 * 1024
 MAX_MESSAGE_LINKS = 5
 DOWNLOAD_TIMEOUT_SECONDS = 300
@@ -72,6 +77,28 @@ MEDIA_EXTENSIONS = {
 }
 
 logger = logging.getLogger("media_downloader_bot")
+
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, format, *args):
+        logger.info(
+            "Health check %s",
+            self.address_string(),
+        )
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    logger.info("Health server listening on port %d", port)
+    server.serve_forever(poll_interval=0.5)
+
 
 QUALITY_FORMATS = {
     "360": "bv*[height<=360]+ba/b[height<=360]/b",
@@ -753,6 +780,28 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+def ping_endpoint(url: str) -> int:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "telegram-media-bot-self-ping/1.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.status
+
+
+async def self_ping(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        if SELF_PING_URL:
+            status = await asyncio.to_thread(ping_endpoint, SELF_PING_URL)
+            logger.info("Self-ping to %s returned HTTP %s", SELF_PING_URL, status)
+        else:
+            bot = await context.bot.get_me()
+            logger.info("Self-ping succeeded for @%s", bot.username)
+    except Exception as error:
+        logger.warning("Self-ping failed gracefully: %s", error)
+
+
 async def post_init(application):
     await application.bot.set_my_commands([
         ("start", "Welcome and main menu"),
@@ -762,10 +811,29 @@ async def post_init(application):
         ("history", "View download history"),
     ])
 
+    if application.job_queue is not None:
+        application.job_queue.run_repeating(
+            self_ping,
+            interval=600,
+            first=600,
+            name="self-ping",
+        )
+        logger.info("Self-ping scheduled every 10 minutes")
+
 
 def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN is missing from .env")
+
+    try:
+        health_thread = threading.Thread(
+            target=run_health_server,
+            name="health-server",
+            daemon=True,
+        )
+        health_thread.start()
+    except Exception as error:
+        logger.exception("Could not start health server: %s", error)
 
     log_formatter = logging.Formatter(
         "%(asctime)s %(levelname)s %(name)s: %(message)s"

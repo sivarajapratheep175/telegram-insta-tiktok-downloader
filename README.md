@@ -16,7 +16,12 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
    ```text
    BOT_TOKEN=your_telegram_bot_token
    COOKIEFILE=C:\path\to\cookies.txt
+   PORT=10000
    ```
+
+   When deployed as a Render Web Service, set `PORT` automatically from Render
+   or leave it unset to use port `10000`. The lightweight health endpoint is
+   available at `/` and returns `Bot is running!`.
 
    If a platform asks the downloader to sign in, you can also add the path to
    an exported Netscape-format cookies file. Do not commit that file.
@@ -30,6 +35,15 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
    ```text
    ALLOWED_USER_IDS=123456789,987654321
    ```
+
+   For hosting platforms that provide a public health endpoint, add:
+
+   ```text
+   SELF_PING_URL=https://your-bot.example.com/health
+   ```
+
+   The bot sends a lightweight ping every 10 minutes. If `SELF_PING_URL` is not
+   set, it performs a lightweight Telegram `getMe` request instead.
 
    Installing `ffmpeg` is recommended for merging separate video and audio streams.
 
