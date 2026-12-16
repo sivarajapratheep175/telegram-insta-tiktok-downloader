@@ -6,12 +6,18 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import (
+    Update,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
@@ -29,7 +35,14 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 COOKIEFILE = os.getenv("COOKIEFILE", "").strip()
 MAX_FILE_SIZE = 49 * 1024 * 1024
 MAX_MESSAGE_LINKS = 5
+DOWNLOAD_TIMEOUT_SECONDS = 300
+MAX_CONCURRENT_DOWNLOADS = 3
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_REQUESTS = 5
 HISTORY_DB = Path(__file__).with_name("bot_history.sqlite3")
+
+download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+recent_user_requests = {}
 
 SUPPORTED_DOMAINS = (
     "instagram.com",
@@ -71,6 +84,9 @@ MESSAGES = {
         "too_large": "File too large to send:",
         "no_history": "No download history yet.",
         "history_title": "Recent downloads:",
+        "rate_limited": "Please wait before sending more downloads.",
+        "settings": "Choose a setting:",
+        "timeout": "The download timed out. Please try again.",
     },
     "ta": {
         "choose_quality": "பதிவிறக்க தரத்தை தேர்வு செய்யவும்:",
@@ -85,12 +101,17 @@ MESSAGES = {
         "too_large": "அனுப்ப முடியாத அளவிற்கு பெரிய கோப்பு:",
         "no_history": "இன்னும் பதிவிறக்க வரலாறு இல்லை.",
         "history_title": "சமீபத்திய பதிவிறக்கங்கள்:",
+        "rate_limited": "மேலும் பதிவிறக்கம் செய்ய சிறிது நேரம் காத்திருக்கவும்.",
+        "settings": "அமைப்பை தேர்வு செய்யவும்:",
+        "timeout": "பதிவிறக்கம் நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்.",
     },
 }
 
 
 def init_database():
     with sqlite3.connect(HISTORY_DB) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS preferences (
@@ -113,10 +134,15 @@ def init_database():
             )
             """
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_user_created "
+            "ON download_history(user_id, created_at DESC)"
+        )
 
 
 def get_preferences(user_id: int):
     with sqlite3.connect(HISTORY_DB) as connection:
+        connection.execute("PRAGMA busy_timeout=5000")
         row = connection.execute(
             "SELECT language, quality FROM preferences WHERE user_id = ?",
             (user_id,),
@@ -128,6 +154,7 @@ def set_preference(user_id: int, name: str, value: str):
     preferences = get_preferences(user_id)
     preferences[name] = value
     with sqlite3.connect(HISTORY_DB) as connection:
+        connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             """
             INSERT INTO preferences (user_id, language, quality)
@@ -147,12 +174,25 @@ def set_preference(user_id: int, name: str, value: str):
 def add_history(user_id: int, url: str, status: str, file_count: int = 0):
     platform = "Instagram" if "instagram.com" in url else "TikTok"
     with sqlite3.connect(HISTORY_DB) as connection:
+        connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             """
             INSERT INTO download_history (user_id, url, platform, status, file_count)
             VALUES (?, ?, ?, ?, ?)
             """,
             (user_id, url, platform, status, file_count),
+        )
+        connection.execute(
+            """
+            DELETE FROM download_history
+            WHERE id IN (
+                SELECT id FROM download_history
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT -1 OFFSET 100
+            )
+            """,
+            (user_id,),
         )
 
 
@@ -168,6 +208,19 @@ def get_history(user_id: int, limit: int = 10):
             """,
             (user_id, limit),
         ).fetchall()
+
+
+def is_rate_limited(user_id: int) -> bool:
+    now = time.monotonic()
+    timestamps = recent_user_requests.setdefault(user_id, [])
+    timestamps[:] = [
+        timestamp for timestamp in timestamps
+        if now - timestamp < RATE_LIMIT_WINDOW_SECONDS
+    ]
+    if len(timestamps) >= RATE_LIMIT_REQUESTS:
+        return True
+    timestamps.append(now)
+    return False
 
 
 def is_supported_url(url: str) -> bool:
@@ -228,7 +281,16 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
             if status.get("status") == "downloading":
                 downloaded = status.get("downloaded_bytes", 0)
                 total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
-                progress["percent"] = round(downloaded * 100 / total, 1) if total else 0
+                item_percent = round(downloaded * 100 / total, 1) if total else 0
+                item_index = status.get("info_dict", {}).get("playlist_index")
+                item_count = status.get("info_dict", {}).get("n_entries")
+                if isinstance(item_index, int) and isinstance(item_count, int) and item_count > 0:
+                    progress["percent"] = round(
+                        ((item_index - 1) * 100 + item_percent) / item_count,
+                        1,
+                    )
+                else:
+                    progress["percent"] = item_percent
                 progress["active"] = True
             elif status.get("status") == "finished":
                 progress["percent"] = 100
@@ -254,27 +316,53 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     language = get_preferences(update.effective_user.id)["language"]
-    welcome = (
-        "👋 Welcome to Media Downloader!\n\n"
-        "Download public media from:\n\n"
-        "📸 Instagram\n"
-        "🎵 TikTok\n\n"
-        "Simply send one or more Instagram or TikTok links.\n\n"
-        "Use /quality to select quality.\n"
-        "Use /language to select Tamil or English.\n"
-        "Use /help for usage details.\n"
-        "⚡ Easy • Fast • Free"
-    )
-    if language == "ta":
-        welcome = (
-            "👋 Media Downloader-க்கு வரவேற்கிறோம்!\n\n"
-            "📸 Instagram மற்றும் 🎵 TikTok பதிவுகளை அனுப்புங்கள்.\n"
-            "/quality தரத்தை தேர்வு செய்யும்.\n"
-            "/language மொழியை தேர்வு செய்யும்.\n"
-            "/help பயன்பாட்டு விவரம் பெறும்."
-        )
+    welcome = """👋 Welcome to Media Downloader!
 
-    await update.effective_message.reply_text(welcome)
+Download your favourite public media.
+
+📸 Instagram
+   • Reels
+   • Posts
+   • Carousel
+
+🎵 TikTok
+   • Videos
+   • Best Available Quality
+
+━━━━━━━━━━━━━━━━━━
+⚡ Fast & Easy Downloads
+
+Send one or more media links."""
+    if language == "ta":
+        welcome = """👋 Media Downloader-க்கு வரவேற்கிறோம்!
+
+உங்களுக்குப் பிடித்த பொதுவான மீடியாவை பதிவிறக்குங்கள்.
+
+📸 Instagram
+   • Reels
+   • Posts
+   • Carousel
+
+🎵 TikTok
+   • வீடியோக்கள்
+   • கிடைக்கும் சிறந்த தரம்
+
+━━━━━━━━━━━━━━━━━━
+⚡ வேகமான & எளிய பதிவிறக்கம்
+
+ஒரு அல்லது பல மீடியா இணைப்புகளை அனுப்புங்கள்."""
+
+    keyboard = [
+        [
+            InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
+            InlineKeyboardButton("🌐 Language", callback_data="menu:language"),
+        ],
+        [InlineKeyboardButton("📊 Download History", callback_data="menu:history")],
+    ]
+    await update.effective_message.reply_text(
+        welcome,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -341,7 +429,46 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     action, value = query.data.split(":", 1)
 
-    if action == "quality":
+    if action == "menu":
+        if value == "settings":
+            keyboard = [
+                [
+                    InlineKeyboardButton("360p", callback_data="quality:360"),
+                    InlineKeyboardButton("720p", callback_data="quality:720"),
+                ],
+                [
+                    InlineKeyboardButton("1080p", callback_data="quality:1080"),
+                    InlineKeyboardButton("Best", callback_data="quality:best"),
+                ],
+            ]
+            language = get_preferences(user_id)["language"]
+            await query.edit_message_text(
+                MESSAGES[language]["choose_quality"],
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        elif value == "language":
+            keyboard = [
+                [
+                    InlineKeyboardButton("English", callback_data="language:en"),
+                    InlineKeyboardButton("தமிழ்", callback_data="language:ta"),
+                ]
+            ]
+            await query.edit_message_text(
+                "Choose language:",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+        elif value == "history":
+            language = get_preferences(user_id)["language"]
+            rows = get_history(user_id)
+            if not rows:
+                text = MESSAGES[language]["no_history"]
+            else:
+                lines = [MESSAGES[language]["history_title"]]
+                for platform, status, file_count, created_at in rows:
+                    lines.append(f"• {platform} | {status} | {file_count} file(s) | {created_at}")
+                text = "\n".join(lines)
+            await query.edit_message_text(text)
+    elif action == "quality":
         set_preference(user_id, "quality", value)
         language = get_preferences(user_id)["language"]
         label = "Best Available" if value == "best" else f"{value}p"
@@ -353,6 +480,63 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "Language set to English." if value == "en" else "மொழி தமிழாக அமைக்கப்பட்டது."
         )
+
+
+async def send_media_files(update: Update, files: list[Path]):
+    sent_count = 0
+    image_and_video = [
+        file for file in files
+        if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mkv", ".webm", ".mov"}
+    ]
+    documents = [file for file in files if file not in image_and_video]
+
+    for start in range(0, len(image_and_video), 10):
+        batch = image_and_video[start:start + 10]
+        handles = []
+        media = []
+        try:
+            for file in batch:
+                handle = file.open("rb")
+                handles.append(handle)
+                if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                    media.append(InputMediaPhoto(handle))
+                else:
+                    media.append(InputMediaVideo(handle))
+            await update.effective_message.reply_media_group(media=media)
+            sent_count += len(batch)
+        except (BadRequest, NetworkError, TelegramError) as media_error:
+            logger.warning("Media group delivery failed; using fallbacks: %s", media_error)
+            for file in batch:
+                try:
+                    with file.open("rb") as handle:
+                        if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                            await update.effective_message.reply_photo(photo=handle)
+                        else:
+                            await update.effective_message.reply_video(video=handle)
+                    sent_count += 1
+                except (BadRequest, NetworkError, TelegramError):
+                    try:
+                        with file.open("rb") as handle:
+                            await update.effective_message.reply_document(document=handle)
+                        sent_count += 1
+                    except (BadRequest, NetworkError, TelegramError) as document_error:
+                        logger.warning("Could not send %s: %s", file.name, document_error)
+        finally:
+            for handle in handles:
+                handle.close()
+
+    for file in documents:
+        try:
+            with file.open("rb") as handle:
+                await update.effective_message.reply_document(
+                    document=handle,
+                    caption="🎵 Downloaded media",
+                )
+            sent_count += 1
+        except (BadRequest, NetworkError, TelegramError) as send_error:
+            logger.warning("Could not send %s: %s", file.name, send_error)
+
+    return sent_count
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -370,6 +554,12 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if is_rate_limited(user_id):
+        await update.effective_message.reply_text(
+            f"⚠️ {MESSAGES[language]['rate_limited']}"
+        )
+        return
+
     for url in urls:
         status = await update.effective_message.reply_text(
             f"⏳ {MESSAGES[language]['processing']}\nPlease wait."
@@ -378,20 +568,38 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         progress = {"percent": 0, "active": True}
 
         try:
-            download_task = asyncio.create_task(
-                asyncio.to_thread(download_media, url, folder, quality, progress)
-            )
-            last_percent = -1
-            while not download_task.done():
-                percent = progress["percent"]
-                if percent != last_percent:
-                    await status.edit_text(
-                        f"⏳ {MESSAGES[language]['processing']} {percent}%"
+            async def run_download():
+                async with download_semaphore:
+                    return await asyncio.to_thread(
+                        download_media,
+                        url,
+                        folder,
+                        quality,
+                        progress,
                     )
-                    last_percent = percent
-                await asyncio.sleep(1)
 
-            files = await download_task
+            download_task = asyncio.create_task(run_download())
+            last_percent = -1
+
+            async def update_progress():
+                nonlocal last_percent
+                while not download_task.done():
+                    percent = progress["percent"]
+                    if percent != last_percent:
+                        await status.edit_text(
+                            f"⏳ {MESSAGES[language]['processing']} {percent}%"
+                        )
+                        last_percent = percent
+                    await asyncio.sleep(1)
+
+            progress_task = asyncio.create_task(update_progress())
+            try:
+                files = await asyncio.wait_for(
+                    download_task,
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
+            finally:
+                progress_task.cancel()
 
             if not files:
                 add_history(user_id, url, "unavailable", 0)
@@ -406,38 +614,16 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ {MESSAGES[language]['completed']} Found {len(files)} media file(s)."
             )
 
+            deliverable_files = []
             for file in files:
                 if file.stat().st_size > MAX_FILE_SIZE:
                     await update.effective_message.reply_text(
                         f"⚠️ {MESSAGES[language]['too_large']} {file.name}"
                     )
-                    continue
+                else:
+                    deliverable_files.append(file)
 
-                try:
-                    with file.open("rb") as media:
-                        suffix = file.suffix.lower()
-                        if suffix in {".mp4", ".mkv", ".webm", ".mov"}:
-                            await update.effective_message.reply_video(
-                                video=media,
-                                caption="✅ Downloaded successfully!"
-                            )
-                        elif suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-                            await update.effective_message.reply_photo(
-                                photo=media,
-                                caption="📸 Downloaded media"
-                            )
-                        else:
-                            await update.effective_message.reply_document(
-                                document=media,
-                                caption="🎵 Downloaded media"
-                            )
-                    sent_count += 1
-                except (BadRequest, NetworkError, TelegramError) as send_error:
-                    logger.warning("Could not send %s: %s", file.name, send_error)
-                    await update.effective_message.reply_text(
-                        f"⚠️ Could not send {file.name}. "
-                        "Telegram may not support this file format."
-                    )
+            sent_count = await send_media_files(update, deliverable_files)
 
             add_history(
                 user_id,
@@ -449,7 +635,10 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as error:
             logger.exception("Download failed for %s", url)
             error_text = str(error).lower()
-            if any(word in error_text for word in ("private", "login", "sign in")):
+            if isinstance(error, asyncio.TimeoutError):
+                message = MESSAGES[language]["timeout"]
+                add_history(user_id, url, "timeout", 0)
+            elif any(word in error_text for word in ("private", "login", "sign in")):
                 message = MESSAGES[language]["private"]
                 add_history(user_id, url, "private", 0)
             elif any(word in error_text for word in ("deleted", "not available", "removed")):
@@ -481,9 +670,20 @@ def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN is missing from .env")
 
+    log_formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    file_handler = RotatingFileHandler(
+        "bot.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(log_formatter)
     logging.basicConfig(
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(), file_handler],
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("telegram").setLevel(logging.INFO)

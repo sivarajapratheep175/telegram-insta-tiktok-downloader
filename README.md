@@ -15,6 +15,7 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
 
    ```text
    BOT_TOKEN=your_telegram_bot_token
+   COOKIEFILE=C:\path\to\cookies.txt
    ```
 
    If a platform asks the downloader to sign in, you can also add the path to
@@ -41,3 +42,5 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
 - Up to 5 URLs can be processed in one message
 
 The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3`. Telegram limits bot uploads to 49 MB per file. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
+
+The bot limits concurrent downloads, applies a per-user request limit, and stops stalled downloads after five minutes. Logs are written to `bot.log` with automatic rotation.

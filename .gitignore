@@ -5,3 +5,5 @@ __pycache__/
 venv/
 media_bot_*/
 bot_history.sqlite3
+bot.log
+bot.log.*
