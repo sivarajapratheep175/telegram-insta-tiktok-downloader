@@ -350,7 +350,13 @@ def download_media(
     if COOKIEFILE:
         cookie_path = Path(COOKIEFILE).expanduser()
         if cookie_path.is_file():
-            options["cookiefile"] = str(cookie_path)
+            writable_cookie_path = Path(folder) / "cookies.txt"
+            try:
+                shutil.copyfile(cookie_path, writable_cookie_path)
+            except OSError:
+                logger.exception("Could not copy COOKIEFILE into the download folder")
+                raise
+            options["cookiefile"] = str(writable_cookie_path)
         else:
             logger.warning("COOKIEFILE does not exist: %s", cookie_path)
 

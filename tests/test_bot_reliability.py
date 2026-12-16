@@ -9,6 +9,48 @@ import bot
 
 
 class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    def test_secret_cookie_file_is_copied_into_writable_download_folder(self):
+        captured_options = {}
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                captured_options.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def extract_info(self, url, download):
+                return {}
+
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            secret_cookie = root_path / "secret-cookie.txt"
+            download_folder = root_path / "download"
+            download_folder.mkdir()
+            cookie_contents = "# Netscape HTTP Cookie File\nexample.com\tTRUE\t/\tFALSE\t0\tname\tvalue\n"
+            secret_cookie.write_text(cookie_contents, encoding="utf-8")
+
+            with patch.object(bot, "COOKIEFILE", str(secret_cookie)), patch.object(
+                bot.yt_dlp,
+                "YoutubeDL",
+                FakeYoutubeDL,
+            ):
+                bot.download_media(
+                    "https://www.instagram.com/reel/example/",
+                    str(download_folder),
+                )
+
+            copied_cookie = Path(captured_options["cookiefile"])
+            self.assertEqual(copied_cookie.parent, download_folder)
+            self.assertNotEqual(copied_cookie, secret_cookie)
+            self.assertEqual(copied_cookie.read_text(encoding="utf-8"), cookie_contents)
+            with copied_cookie.open("a", encoding="utf-8") as cookie_file:
+                cookie_file.write("# writable copy\n")
+            self.assertEqual(secret_cookie.read_text(encoding="utf-8"), cookie_contents)
+
     def test_extract_keeps_links_beyond_per_message_limit(self):
         message = " ".join(
             f"https://www.tiktok.com/@user/video/{index}"

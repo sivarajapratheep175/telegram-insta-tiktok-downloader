@@ -83,7 +83,9 @@ The bot limits concurrent downloads, applies a per-user request limit, and stops
    | `COOKIEFILE` | Full path to the cookies Secret File, if used |
 
    Render sets `PORT` automatically, so do not set it manually. The bot starts its health endpoint (`/`) on that port.
-4. If Instagram cookies are required, do not commit the Netscape-format cookies file to GitHub. Add it under Render **Secret Files**, then set `COOKIEFILE` to its mount path. Restrict access with `ALLOWED_USER_IDS` when using account cookies.
+4. If Instagram cookies are required, do not commit the Netscape-format cookies file to GitHub. Add it under Render **Secret Files**, then set `COOKIEFILE` to its mount path. Before each download, the bot copies that read-only secret into the download's temporary writable folder and gives the copy to yt-dlp. The temporary copy is removed with the download files. Restrict access with `ALLOWED_USER_IDS` when using account cookies.
 5. Select **Create Web Service** to deploy. Check the deploy logs for `Application started` and `Health server listening on port ...`. Opening the Render service URL should show `Bot is running!`.
+
+Run only one active polling instance for a Telegram bot token: set the Render instance count to one and do not run `bot.py` on a laptop or another host at the same time. Multiple `getUpdates` pollers for the same token cause Telegram `Conflict` errors.
 
 Do not upload `.env` to Render or commit it to Git. Store secrets only in the Dashboard's Environment Variables or Secret Files. Free Web Services may spin down after inactivity; the HTTP health endpoint alone does not guarantee 24/7 uptime. Check Render's current free-tier terms and limits when choosing a plan.
