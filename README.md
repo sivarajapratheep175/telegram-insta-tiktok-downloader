@@ -66,3 +66,24 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
 The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3`. Telegram limits bot uploads to 49 MB per file. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
 
 The bot limits concurrent downloads, applies a per-user request limit, and stops stalled downloads after five minutes. Logs are written to `bot.log` with automatic rotation.
+
+## Deploying on Render
+
+1. Push this project to GitHub. In the Render Dashboard, choose **New + → Web Service** and connect the repository. Do not select **Background Worker**.
+2. Configure the service:
+   - **Runtime:** Python
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `python bot.py`
+3. Under **Environment → Add Environment Variable**, add the values you need:
+
+   | Key | Value |
+   | --- | --- |
+   | `BOT_TOKEN` | The Telegram bot token from BotFather |
+   | `ALLOWED_USER_IDS` | Allowed Telegram user IDs, e.g. `123456789,987654321` |
+   | `COOKIEFILE` | Full path to the cookies Secret File, if used |
+
+   Render sets `PORT` automatically, so do not set it manually. The bot starts its health endpoint (`/`) on that port.
+4. If Instagram cookies are required, do not commit the Netscape-format cookies file to GitHub. Add it under Render **Secret Files**, then set `COOKIEFILE` to its mount path. Restrict access with `ALLOWED_USER_IDS` when using account cookies.
+5. Select **Create Web Service** to deploy. Check the deploy logs for `Application started` and `Health server listening on port ...`. Opening the Render service URL should show `Bot is running!`.
+
+Do not upload `.env` to Render or commit it to Git. Store secrets only in the Dashboard's Environment Variables or Secret Files. Free Web Services may spin down after inactivity; the HTTP health endpoint alone does not guarantee 24/7 uptime. Check Render's current free-tier terms and limits when choosing a plan.
