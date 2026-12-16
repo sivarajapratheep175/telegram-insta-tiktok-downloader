@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import uuid
 import urllib.request
 import urllib.error
 import threading
@@ -55,11 +56,20 @@ FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
 
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 recent_user_requests = {}
-cancel_requested = set()
+active_downloads = {}
 
 
 class DownloadCancelled(Exception):
     pass
+
+
+class DownloadTimedOut(asyncio.TimeoutError):
+    pass
+
+
+class DownloadTooLarge(Exception):
+    pass
+
 
 SUPPORTED_DOMAINS = (
     "instagram.com",
@@ -117,15 +127,24 @@ MESSAGES = {
         "private": "This post is private or restricted.",
         "deleted": "This post was deleted or is no longer available.",
         "unsupported": "This post is unsupported or unavailable.",
-        "failed": "Download failed. Please try again later.",
         "processing": "Processing your media...",
         "completed": "Download completed!",
         "too_large": "File too large to send:",
         "no_history": "No download history yet.",
         "history_title": "Recent downloads:",
-        "rate_limited": "Please wait before sending more downloads.",
         "settings": "Choose a setting:",
         "timeout": "The download timed out. Please try again.",
+        "links_skipped": "I'll process the first {limit} links. Please send the other {count} separately.",
+        "rate_limited": "You've reached 5 download requests per minute. Try again in {seconds} seconds.",
+        "cancel_requested": "Cancellation requested. Stopping the current download...",
+        "cancelled": "Download batch cancelled.",
+        "retrying_360": "A file exceeded Telegram's 49 MB limit. Retrying at 360p...",
+        "file_too_large": "This file is over Telegram's 49 MB limit. Choose a lower quality with /quality, then resend the link.",
+        "uploading": "Uploading {count} media file(s)...",
+        "upload_success": "Sent {count} file(s).",
+        "upload_failed": "Download finished, but Telegram could not upload the file.",
+        "platform_busy": "The platform is busy or rate-limiting requests. Please try again later.",
+        "failed": "Couldn't download this. Check that the link opens in your browser, then send it again.",
     },
     "ta": {
         "choose_quality": "பதிவிறக்க தரத்தை தேர்வு செய்யவும்:",
@@ -134,15 +153,24 @@ MESSAGES = {
         "private": "இந்த பதிவு தனிப்பட்டதாக உள்ளது அல்லது அணுகல் முடியாது.",
         "deleted": "இந்த பதிவு நீக்கப்பட்டது அல்லது இனி கிடைக்காது.",
         "unsupported": "இந்த பதிவின் வடிவம் ஆதரிக்கப்படவில்லை அல்லது கிடைக்கவில்லை.",
-        "failed": "பதிவிறக்கம் தோல்வியடைந்தது. பிறகு முயற்சிக்கவும்.",
         "processing": "மீடியாவை செயலாக்குகிறோம்...",
         "completed": "பதிவிறக்கம் முடிந்தது!",
         "too_large": "அனுப்ப முடியாத அளவிற்கு பெரிய கோப்பு:",
         "no_history": "இன்னும் பதிவிறக்க வரலாறு இல்லை.",
         "history_title": "சமீபத்திய பதிவிறக்கங்கள்:",
-        "rate_limited": "மேலும் பதிவிறக்கம் செய்ய சிறிது நேரம் காத்திருக்கவும்.",
         "settings": "அமைப்பை தேர்வு செய்யவும்:",
         "timeout": "பதிவிறக்கம் நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்.",
+        "links_skipped": "முதல் {limit} இணைப்புகளை மட்டும் பதிவிறக்குகிறேன். மீதமுள்ள {count} இணைப்புகளை தனியாக அனுப்பவும்.",
+        "rate_limited": "ஒரு நிமிடத்தில் 5 பதிவிறக்க கோரிக்கைகள் முடிந்துவிட்டன. {seconds} விநாடிகளில் மீண்டும் முயற்சிக்கவும்.",
+        "cancel_requested": "ரத்து கோரிக்கை பெறப்பட்டது. பதிவிறக்கம் நிறுத்தப்படுகிறது...",
+        "cancelled": "பதிவிறக்கத் தொகுப்பு ரத்து செய்யப்பட்டது.",
+        "retrying_360": "கோப்பு 49 MB-ஐ கடந்தது. 360p-ல் மீண்டும் முயற்சிக்கிறேன்...",
+        "file_too_large": "இந்த கோப்பு Telegram-ன் 49 MB வரம்பை கடந்தது. /quality மூலம் குறைந்த தரத்தைத் தேர்வு செய்து மீண்டும் அனுப்பவும்.",
+        "uploading": "{count} மீடியா கோப்புகள் அனுப்பப்படுகின்றன...",
+        "upload_success": "{count} கோப்புகள் அனுப்பப்பட்டன.",
+        "upload_failed": "பதிவிறக்கம் முடிந்தது, ஆனால் Telegram-க்கு கோப்பை அனுப்ப முடியவில்லை.",
+        "platform_busy": "தளம் தற்போது செயல்பாட்டில் உள்ளது அல்லது கோரிக்கைகளை கட்டுப்படுத்துகிறது. பின்னர் முயற்சிக்கவும்.",
+        "failed": "பதிவிறக்க முடியவில்லை. இணைப்பு browser-ல் திறக்கிறதா சரிபார்த்து மீண்டும் அனுப்பவும்.",
     },
 }
 
@@ -249,7 +277,7 @@ def get_history(user_id: int, limit: int = 10):
         ).fetchall()
 
 
-def is_rate_limited(user_id: int) -> bool:
+def rate_limit_retry_after(user_id: int) -> int:
     now = time.monotonic()
     timestamps = recent_user_requests.setdefault(user_id, [])
     timestamps[:] = [
@@ -257,9 +285,9 @@ def is_rate_limited(user_id: int) -> bool:
         if now - timestamp < RATE_LIMIT_WINDOW_SECONDS
     ]
     if len(timestamps) >= RATE_LIMIT_REQUESTS:
-        return True
+        return max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - timestamps[0])))
     timestamps.append(now)
-    return False
+    return 0
 
 
 def is_supported_url(url: str) -> bool:
@@ -285,12 +313,16 @@ def extract_supported_urls(text: str):
             candidate = "https://" + candidate
         if is_supported_url(candidate) and candidate not in urls:
             urls.append(candidate)
-    if len(urls) > MAX_MESSAGE_LINKS:
-        logger.warning("Message contained %d links; processing the first %d", len(urls), MAX_MESSAGE_LINKS)
-    return urls[:MAX_MESSAGE_LINKS]
+    return urls
 
 
-def download_media(url: str, folder: str, quality: str = "best", progress: dict | None = None):
+def download_media(
+    url: str,
+    folder: str,
+    quality: str = "best",
+    progress: dict | None = None,
+    cancel_event: threading.Event | None = None,
+):
     quality_format = QUALITY_FORMATS.get(quality, QUALITY_FORMATS["best"])
     options = {
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
@@ -324,13 +356,12 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
 
     if progress is not None:
         progress["started_at"] = time.monotonic()
-        progress["cancel_requested"] = False
 
         def progress_hook(status):
-            if progress["cancel_requested"]:
+            if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled("Download cancelled by user")
             if time.monotonic() - progress["started_at"] > DOWNLOAD_TIMEOUT_SECONDS:
-                raise DownloadCancelled("Download timed out")
+                raise DownloadTimedOut("Download timed out")
             if status.get("status") == "downloading":
                 downloaded = status.get("downloaded_bytes", 0)
                 total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
@@ -365,6 +396,154 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
     ]
 
     return sorted(files, key=lambda file: file.name)
+
+
+async def download_attempt(
+    url: str,
+    folder: str,
+    quality: str,
+    progress: dict,
+    job: dict,
+    status,
+    language: str,
+    job_id: str,
+):
+    async def perform_download():
+        acquire_task = asyncio.create_task(download_semaphore.acquire())
+        cancel_task = asyncio.create_task(job["cancel_async"].wait())
+        await asyncio.wait(
+            (acquire_task, cancel_task),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if job["cancel_event"].is_set():
+            if acquire_task.done() and not acquire_task.cancelled():
+                if acquire_task.result():
+                    download_semaphore.release()
+            else:
+                acquire_task.cancel()
+            await asyncio.gather(acquire_task, cancel_task, return_exceptions=True)
+            raise DownloadCancelled("Download cancelled by user")
+
+        cancel_task.cancel()
+        await asyncio.gather(cancel_task, return_exceptions=True)
+        try:
+            if job["cancel_event"].is_set():
+                raise DownloadCancelled("Download cancelled by user")
+            return await asyncio.to_thread(
+                download_media,
+                url,
+                folder,
+                quality,
+                progress,
+                job["cancel_event"],
+            )
+        finally:
+            download_semaphore.release()
+
+    download_task = asyncio.create_task(perform_download())
+
+    async def update_progress():
+        last_percent = None
+        while not download_task.done():
+            if job["cancel_event"].is_set():
+                return
+            percent = progress.get("percent", 0)
+            if percent != last_percent:
+                try:
+                    await status.edit_text(
+                        f"⏳ {MESSAGES[language]['processing']} {percent}%",
+                        reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{job_id}")]
+                        ]),
+                    )
+                except TelegramError as error:
+                    logger.warning("Could not update download progress: %s", error)
+                last_percent = percent
+            await asyncio.sleep(4)
+
+    progress_task = asyncio.create_task(update_progress())
+    try:
+        done, _ = await asyncio.wait(
+            (download_task,),
+            timeout=DOWNLOAD_TIMEOUT_SECONDS,
+        )
+        if not done:
+            job["timed_out"] = True
+            job["cancel_event"].set()
+            job["cancel_async"].set()
+            try:
+                await download_task
+            except (DownloadCancelled, DownloadTimedOut):
+                pass
+            raise DownloadTimedOut
+        return await download_task
+    finally:
+        progress_task.cancel()
+        await asyncio.gather(progress_task, return_exceptions=True)
+
+
+async def download_with_size_fallback(
+    url: str,
+    folder: str,
+    quality: str,
+    progress: dict,
+    job: dict,
+    status,
+    language: str,
+    job_id: str,
+):
+    async def retry_at_360():
+        await status.edit_text(
+            f"↘️ {MESSAGES[language]['retrying_360']}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⛔ Cancel batch", callback_data=f"cancel:{job_id}")]
+            ]),
+        )
+        retry_folder = str(Path(folder) / "retry_360")
+        Path(retry_folder).mkdir(exist_ok=True)
+        return await download_attempt(
+            url,
+            retry_folder,
+            "360",
+            {"percent": 0},
+            job,
+            status,
+            language,
+            job_id,
+        )
+
+    try:
+        files = await download_attempt(
+            url,
+            folder,
+            quality,
+            progress,
+            job,
+            status,
+            language,
+            job_id,
+        )
+    except Exception as error:
+        error_text = str(error).lower()
+        is_size_limit_error = any(
+            phrase in error_text
+            for phrase in ("max-filesize", "file is larger than", "exceeds the maximum file size")
+        )
+        if quality == "360" or not is_size_limit_error:
+            raise
+        files = await retry_at_360()
+        if not files:
+            raise DownloadTooLarge("No file under Telegram's size limit was available") from error
+        return files
+
+    if quality != "360" and any(
+        file.stat().st_size > MAX_FILE_SIZE for file in files
+    ):
+        retry_files = await retry_at_360()
+        if retry_files:
+            return retry_files
+    return files
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -478,14 +657,23 @@ async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     user_id = update.effective_user.id
+    if query.data.startswith("cancel:"):
+        job_id = query.data.partition(":")[2]
+        job = active_downloads.get(job_id)
+        if not job or job["user_id"] != user_id:
+            await query.answer("This download is no longer active.", show_alert=True)
+            return
+        job["cancel_event"].set()
+        job["cancel_async"].set()
+        job["user_cancelled"] = True
+        language = get_preferences(user_id)["language"]
+        await query.answer(MESSAGES[language]["cancel_requested"])
+        return
+
+    await query.answer()
     if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
         await query.edit_message_text("This bot is not available for your account.")
-        return
-    if query.data.startswith("cancel:"):
-        cancel_requested.add(user_id)
-        await query.edit_message_text("⛔ Download cancelled.")
         return
     action, value = query.data.split(":", 1)
 
@@ -542,7 +730,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def send_media_files(update: Update, files: list[Path]):
+async def send_media_files(
+    update: Update,
+    files: list[Path],
+    cancel_event: threading.Event | None = None,
+):
     sent_count = 0
     image_and_video = [
         file for file in files
@@ -551,6 +743,8 @@ async def send_media_files(update: Update, files: list[Path]):
     documents = [file for file in files if file not in image_and_video]
 
     for start in range(0, len(image_and_video), 10):
+        if cancel_event and cancel_event.is_set():
+            return sent_count
         batch = image_and_video[start:start + 10]
         handles = []
         media = []
@@ -567,6 +761,8 @@ async def send_media_files(update: Update, files: list[Path]):
         except (BadRequest, NetworkError, TelegramError) as media_error:
             logger.warning("Media group delivery failed; using fallbacks: %s", media_error)
             for file in batch:
+                if cancel_event and cancel_event.is_set():
+                    return sent_count
                 try:
                     with file.open("rb") as handle:
                         if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
@@ -586,6 +782,8 @@ async def send_media_files(update: Update, files: list[Path]):
                 handle.close()
 
     for file in documents:
+        if cancel_event and cancel_event.is_set():
+            break
         try:
             with file.open("rb") as handle:
                 await update.effective_message.reply_document(
@@ -601,7 +799,7 @@ async def send_media_files(update: Update, files: list[Path]):
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text or ""
-    urls = extract_supported_urls(text)
+    all_urls = extract_supported_urls(text)
     user_id = update.effective_user.id
     if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
         await update.effective_message.reply_text(
@@ -612,7 +810,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     language = preferences["language"]
     quality = preferences["quality"]
 
-    if not urls:
+    if not all_urls:
         if text and not text.lstrip().startswith("/"):
             await update.effective_message.reply_text(
                 "Send a public Instagram or TikTok link, for example:\n"
@@ -628,151 +826,162 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    if is_rate_limited(user_id):
+    retry_after = rate_limit_retry_after(user_id)
+    if retry_after:
         await update.effective_message.reply_text(
-            f"⚠️ {MESSAGES[language]['rate_limited']}"
+            f"⚠️ {MESSAGES[language]['rate_limited'].format(seconds=retry_after)}"
         )
         return
 
-    for url in urls:
-        status = await update.effective_message.reply_text(
-            f"⏳ {MESSAGES[language]['processing']}\nPlease wait.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{user_id}")]
-            ]),
+    urls = all_urls[:MAX_MESSAGE_LINKS]
+    skipped_count = len(all_urls) - len(urls)
+    if skipped_count:
+        await update.effective_message.reply_text(
+            MESSAGES[language]["links_skipped"].format(
+                limit=MAX_MESSAGE_LINKS,
+                count=skipped_count,
+            )
         )
-        folder = tempfile.mkdtemp(prefix="media_bot_")
-        progress = {"percent": 0, "active": True}
-        cancel_requested.discard(user_id)
 
-        try:
-            async def run_download():
-                async with download_semaphore:
-                    return await asyncio.to_thread(
-                        download_media,
-                        url,
-                        folder,
-                        quality,
-                        progress,
-                    )
+    job_id = uuid.uuid4().hex[:10]
+    job = {
+        "user_id": user_id,
+        "cancel_event": threading.Event(),
+        "cancel_async": asyncio.Event(),
+        "user_cancelled": False,
+    }
+    active_downloads[job_id] = job
+    cancel_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⛔ Cancel batch", callback_data=f"cancel:{job_id}")]
+    ])
 
-            download_task = asyncio.create_task(run_download())
-            last_percent = -1
+    try:
+        for url in urls:
+            if job["cancel_event"].is_set():
+                break
 
-            async def update_progress():
-                nonlocal last_percent
-                while not download_task.done():
-                    if user_id in cancel_requested:
-                        progress["cancel_requested"] = True
-                    percent = progress["percent"]
-                    if percent != last_percent:
-                        await status.edit_text(
-                            f"⏳ {MESSAGES[language]['processing']} {percent}%",
-                            reply_markup=InlineKeyboardMarkup([
-                                [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{user_id}")]
-                            ]),
-                        )
-                        last_percent = percent
-                    await asyncio.sleep(3)
-
-            progress_task = asyncio.create_task(update_progress())
+            status = await update.effective_message.reply_text(
+                f"⏳ {MESSAGES[language]['processing']}\nPlease wait.",
+                reply_markup=cancel_markup,
+            )
+            folder = tempfile.mkdtemp(prefix="media_bot_")
             try:
-                files = await asyncio.wait_for(
-                    download_task,
-                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                progress = {"percent": 0}
+                files = await download_with_size_fallback(
+                    url,
+                    folder,
+                    quality,
+                    progress,
+                    job,
+                    status,
+                    language,
+                    job_id,
                 )
-            finally:
-                progress_task.cancel()
 
-            if not files:
-                if quality != "360":
+                if job["cancel_event"].is_set():
+                    raise DownloadCancelled("Download cancelled by user")
+
+                if not files:
+                    add_history(user_id, url, "unavailable", 0)
                     await status.edit_text(
-                        "↘️ Retrying at 360p to fit Telegram's 49 MB limit..."
+                        "❌ Unable to download this media.\n"
+                        "The post may be private, unavailable, or unsupported."
                     )
-                    folder_for_retry = folder
-                    progress = {"percent": 0, "active": True}
-                    files = await asyncio.to_thread(
-                        download_media,
-                        url,
-                        folder_for_retry,
-                        "360",
-                        progress,
-                    )
+                    continue
 
-            if not files:
-                add_history(user_id, url, "unavailable", 0)
+                deliverable_files = []
+                for file in files:
+                    if file.stat().st_size > MAX_FILE_SIZE:
+                        await update.effective_message.reply_text(
+                            f"⚠️ {MESSAGES[language]['file_too_large']}"
+                        )
+                    else:
+                        deliverable_files.append(file)
+
+                if job["cancel_event"].is_set():
+                    raise DownloadCancelled("Download cancelled by user")
                 await status.edit_text(
-                    "❌ Unable to download this media.\n"
-                    "The post may be private, unavailable, or unsupported."
+                    f"📤 {MESSAGES[language]['uploading'].format(count=len(deliverable_files))}",
+                    reply_markup=cancel_markup,
                 )
-                continue
+                sent_count = await send_media_files(
+                    update,
+                    deliverable_files,
+                    job["cancel_event"],
+                )
 
-            await status.edit_text(
-                f"📤 Uploading {len(files)} media file(s)..."
-            )
+                if job["cancel_event"].is_set():
+                    add_history(user_id, url, "cancelled", sent_count)
+                    await status.edit_text(
+                        f"⛔ {MESSAGES[language]['cancelled']} "
+                        f"({sent_count} file(s) already sent)."
+                    )
+                    break
 
-            deliverable_files = []
-            for file in files:
-                if file.stat().st_size > MAX_FILE_SIZE:
-                    await update.effective_message.reply_text(
-                        f"⚠️ {MESSAGES[language]['too_large']} {file.name}"
+                if sent_count:
+                    await status.edit_text(
+                        f"✅ {MESSAGES[language]['completed']} "
+                        f"{MESSAGES[language]['upload_success'].format(count=sent_count)}"
                     )
                 else:
-                    deliverable_files.append(file)
+                    await status.edit_text(
+                        f"⚠️ {MESSAGES[language]['upload_failed']}"
+                    )
 
-            sent_count = await send_media_files(update, deliverable_files)
-            if sent_count:
-                await status.edit_text(
-                    f"✅ {MESSAGES[language]['completed']} Sent {sent_count} file(s)."
+                add_history(
+                    user_id,
+                    url,
+                    "success" if sent_count else "downloaded_not_sent",
+                    sent_count,
                 )
-            else:
-                await status.edit_text(
-                    "⚠️ Download completed, but Telegram could not upload the file."
-                )
 
-            add_history(
-                user_id,
-                url,
-                "success" if sent_count else "downloaded_not_sent",
-                sent_count,
-            )
+            except Exception as error:
+                error_text = str(error).lower()
+                if job["user_cancelled"] or isinstance(error, DownloadCancelled):
+                    add_history(user_id, url, "cancelled", 0)
+                    await status.edit_text(f"⛔ {MESSAGES[language]['cancelled']}")
+                    break
+                if isinstance(error, asyncio.TimeoutError):
+                    add_history(user_id, url, "timeout", 0)
+                    await status.edit_text(f"❌ {MESSAGES[language]['timeout']}")
+                    job["cancel_event"].clear()
+                    job["cancel_async"].clear()
+                    job.pop("timed_out", None)
+                    continue
+                if isinstance(error, DownloadTooLarge) or "max-filesize" in error_text:
+                    add_history(user_id, url, "too_large", 0)
+                    await status.edit_text(f"⚠️ {MESSAGES[language]['file_too_large']}")
+                    continue
 
-        except Exception as error:
-            logger.exception("Download failed for %s", url)
-            error_text = str(error).lower()
-            if isinstance(error, asyncio.TimeoutError) or isinstance(error, DownloadCancelled):
-                if user_id in cancel_requested:
-                    message = "⛔ Download cancelled."
+                logger.exception("Download failed for %s", url)
+                if any(word in error_text for word in (
+                    "rate limit", "rate-limit", "too many requests"
+                )):
+                    message = MESSAGES[language]["platform_busy"]
+                    history_status = "platform_busy"
+                elif "requested format is not available" in error_text:
+                    message = MESSAGES[language]["unsupported"]
+                    history_status = "unsupported"
+                elif any(word in error_text for word in ("private", "login", "sign in")):
+                    message = MESSAGES[language]["private"]
+                    history_status = "private"
+                elif any(word in error_text for word in ("deleted", "removed")):
+                    message = MESSAGES[language]["deleted"]
+                    history_status = "deleted"
+                elif any(word in error_text for word in ("unsupported", "unavailable", "no video formats")):
+                    message = MESSAGES[language]["unsupported"]
+                    history_status = "unsupported"
                 else:
-                    message = MESSAGES[language]["timeout"]
-                add_history(user_id, url, "cancelled" if user_id in cancel_requested else "timeout", 0)
-            elif "requested format is not available" in error_text:
-                message = MESSAGES[language]["unsupported"]
-                add_history(user_id, url, "unsupported", 0)
-            elif "rate limit" in error_text or "too many requests" in error_text:
-                message = "The platform is busy. Please try again later."
-                add_history(user_id, url, "platform_busy", 0)
-            elif isinstance(error, asyncio.TimeoutError):
-                message = MESSAGES[language]["timeout"]
-                add_history(user_id, url, "timeout", 0)
-            elif any(word in error_text for word in ("private", "login", "sign in")):
-                message = MESSAGES[language]["private"]
-                add_history(user_id, url, "private", 0)
-            elif any(word in error_text for word in ("deleted", "not available", "removed")):
-                message = MESSAGES[language]["deleted"]
-                add_history(user_id, url, "deleted", 0)
-            elif any(word in error_text for word in ("unsupported", "unavailable", "no video formats")):
-                message = MESSAGES[language]["unsupported"]
-                add_history(user_id, url, "unsupported", 0)
-            else:
-                message = MESSAGES[language]["failed"]
-                add_history(user_id, url, "failed", 0)
-            await status.edit_text(
-                f"❌ {message}"
-            )
+                    message = MESSAGES[language]["failed"]
+                    history_status = "failed"
 
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
+                add_history(user_id, url, history_status, 0)
+                await status.edit_text(f"❌ {message}")
+
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+    finally:
+        active_downloads.pop(job_id, None)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
