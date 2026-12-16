@@ -39,10 +39,20 @@ DOWNLOAD_TIMEOUT_SECONDS = 300
 MAX_CONCURRENT_DOWNLOADS = 3
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_REQUESTS = 5
+ALLOWED_USER_IDS = {
+    int(value.strip())
+    for value in os.getenv("ALLOWED_USER_IDS", "").split(",")
+    if value.strip().isdigit()
+}
 HISTORY_DB = Path(__file__).with_name("bot_history.sqlite3")
 
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 recent_user_requests = {}
+cancel_requested = set()
+
+
+class DownloadCancelled(Exception):
+    pass
 
 SUPPORTED_DOMAINS = (
     "instagram.com",
@@ -238,19 +248,25 @@ def is_supported_url(url: str) -> bool:
 
 
 def extract_supported_urls(text: str):
-    candidates = re.findall(r"https?://[^\s]+", text)
+    candidates = re.findall(r"(?:https?://)?(?:www\.|m\.|vm\.|vt\.)?(?:instagram\.com|tiktok\.com)/[^\s]+", text, re.I)
     urls = []
     for candidate in candidates:
         candidate = candidate.rstrip(".,)!]}>")
+        if not candidate.lower().startswith(("http://", "https://")):
+            candidate = "https://" + candidate
         if is_supported_url(candidate) and candidate not in urls:
             urls.append(candidate)
+    if len(urls) > MAX_MESSAGE_LINKS:
+        logger.warning("Message contained %d links; processing the first %d", len(urls), MAX_MESSAGE_LINKS)
     return urls[:MAX_MESSAGE_LINKS]
 
 
 def download_media(url: str, folder: str, quality: str = "best", progress: dict | None = None):
+    quality_format = QUALITY_FORMATS.get(quality, QUALITY_FORMATS["best"])
     options = {
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
-        "format": QUALITY_FORMATS.get(quality, QUALITY_FORMATS["best"]),
+        "format": quality_format,
+        "format_sort": ["res"] if quality == "best" else [f"res:{quality}", "res"],
         "merge_output_format": "mp4",
         "max_filesize": MAX_FILE_SIZE,
         # Instagram carousels are returned by yt-dlp as playlists.
@@ -277,7 +293,14 @@ def download_media(url: str, folder: str, quality: str = "best", progress: dict 
             logger.warning("COOKIEFILE does not exist: %s", cookie_path)
 
     if progress is not None:
+        progress["started_at"] = time.monotonic()
+        progress["cancel_requested"] = False
+
         def progress_hook(status):
+            if progress["cancel_requested"]:
+                raise DownloadCancelled("Download cancelled by user")
+            if time.monotonic() - progress["started_at"] > DOWNLOAD_TIMEOUT_SECONDS:
+                raise DownloadCancelled("Download timed out")
             if status.get("status") == "downloading":
                 downloaded = status.get("downloaded_bytes", 0)
                 total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
@@ -427,6 +450,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     user_id = update.effective_user.id
+    if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
+        await query.edit_message_text("This bot is not available for your account.")
+        return
+    if query.data.startswith("cancel:"):
+        cancel_requested.add(user_id)
+        await query.edit_message_text("⛔ Download cancelled.")
+        return
     action, value = query.data.split(":", 1)
 
     if action == "menu":
@@ -543,15 +573,29 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text or ""
     urls = extract_supported_urls(text)
     user_id = update.effective_user.id
+    if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
+        await update.effective_message.reply_text(
+            "This bot is not available for your account."
+        )
+        return
     preferences = get_preferences(user_id)
     language = preferences["language"]
     quality = preferences["quality"]
 
     if not urls:
-        await update.effective_message.reply_text(
-            "❌ Unsupported link!\n"
-            "Please send an Instagram or TikTok URL."
-        )
+        if text and not text.lstrip().startswith("/"):
+            await update.effective_message.reply_text(
+                "Send a public Instagram or TikTok link, for example:\n"
+                "https://www.instagram.com/reel/...\n"
+                "https://www.tiktok.com/@user/video/..."
+                if language == "en"
+                else "Instagram அல்லது TikTok பொதுப் பதிவின் இணைப்பை அனுப்பவும்."
+            )
+        else:
+            await update.effective_message.reply_text(
+                "❌ Unsupported link!\n"
+                "Please send an Instagram or TikTok URL."
+            )
         return
 
     if is_rate_limited(user_id):
@@ -562,10 +606,14 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for url in urls:
         status = await update.effective_message.reply_text(
-            f"⏳ {MESSAGES[language]['processing']}\nPlease wait."
+            f"⏳ {MESSAGES[language]['processing']}\nPlease wait.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{user_id}")]
+            ]),
         )
         folder = tempfile.mkdtemp(prefix="media_bot_")
         progress = {"percent": 0, "active": True}
+        cancel_requested.discard(user_id)
 
         try:
             async def run_download():
@@ -584,13 +632,18 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             async def update_progress():
                 nonlocal last_percent
                 while not download_task.done():
+                    if user_id in cancel_requested:
+                        progress["cancel_requested"] = True
                     percent = progress["percent"]
                     if percent != last_percent:
                         await status.edit_text(
-                            f"⏳ {MESSAGES[language]['processing']} {percent}%"
+                            f"⏳ {MESSAGES[language]['processing']} {percent}%",
+                            reply_markup=InlineKeyboardMarkup([
+                                [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{user_id}")]
+                            ]),
                         )
                         last_percent = percent
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(3)
 
             progress_task = asyncio.create_task(update_progress())
             try:
@@ -602,6 +655,21 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 progress_task.cancel()
 
             if not files:
+                if quality != "360":
+                    await status.edit_text(
+                        "↘️ Retrying at 360p to fit Telegram's 49 MB limit..."
+                    )
+                    folder_for_retry = folder
+                    progress = {"percent": 0, "active": True}
+                    files = await asyncio.to_thread(
+                        download_media,
+                        url,
+                        folder_for_retry,
+                        "360",
+                        progress,
+                    )
+
+            if not files:
                 add_history(user_id, url, "unavailable", 0)
                 await status.edit_text(
                     "❌ Unable to download this media.\n"
@@ -609,9 +677,8 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 continue
 
-            sent_count = 0
             await status.edit_text(
-                f"✅ {MESSAGES[language]['completed']} Found {len(files)} media file(s)."
+                f"📤 Uploading {len(files)} media file(s)..."
             )
 
             deliverable_files = []
@@ -624,6 +691,14 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     deliverable_files.append(file)
 
             sent_count = await send_media_files(update, deliverable_files)
+            if sent_count:
+                await status.edit_text(
+                    f"✅ {MESSAGES[language]['completed']} Sent {sent_count} file(s)."
+                )
+            else:
+                await status.edit_text(
+                    "⚠️ Download completed, but Telegram could not upload the file."
+                )
 
             add_history(
                 user_id,
@@ -635,7 +710,19 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as error:
             logger.exception("Download failed for %s", url)
             error_text = str(error).lower()
-            if isinstance(error, asyncio.TimeoutError):
+            if isinstance(error, asyncio.TimeoutError) or isinstance(error, DownloadCancelled):
+                if user_id in cancel_requested:
+                    message = "⛔ Download cancelled."
+                else:
+                    message = MESSAGES[language]["timeout"]
+                add_history(user_id, url, "cancelled" if user_id in cancel_requested else "timeout", 0)
+            elif "requested format is not available" in error_text:
+                message = MESSAGES[language]["unsupported"]
+                add_history(user_id, url, "unsupported", 0)
+            elif "rate limit" in error_text or "too many requests" in error_text:
+                message = "The platform is busy. Please try again later."
+                add_history(user_id, url, "platform_busy", 0)
+            elif isinstance(error, asyncio.TimeoutError):
                 message = MESSAGES[language]["timeout"]
                 add_history(user_id, url, "timeout", 0)
             elif any(word in error_text for word in ("private", "login", "sign in")):
@@ -666,6 +753,16 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def post_init(application):
+    await application.bot.set_my_commands([
+        ("start", "Welcome and main menu"),
+        ("help", "Usage help"),
+        ("quality", "Choose video quality"),
+        ("language", "Choose Tamil or English"),
+        ("history", "View download history"),
+    ])
+
+
 def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN is missing from .env")
@@ -689,7 +786,13 @@ def main():
     logging.getLogger("telegram").setLevel(logging.INFO)
     init_database()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("quality", quality_command))
@@ -707,7 +810,7 @@ def main():
     logger.info("Media Downloader Bot is running")
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
 
 

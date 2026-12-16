@@ -25,6 +25,14 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
    COOKIEFILE=C:\path\to\cookies.txt
    ```
 
+   To restrict the bot to specific Telegram user IDs, add:
+
+   ```text
+   ALLOWED_USER_IDS=123456789,987654321
+   ```
+
+   Installing `ffmpeg` is recommended for merging separate video and audio streams.
+
 4. Run:
 
    ```powershell
