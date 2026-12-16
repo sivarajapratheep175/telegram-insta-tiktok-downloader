@@ -63,7 +63,9 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
 - Send a public Instagram or TikTok URL
 - Up to 5 URLs can be processed in one message
 
-The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3`. Telegram limits bot uploads to 49 MB per file. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
+The Quality menu also toggles separate MP3 audio delivery (on by default). For each downloaded video, the bot extracts audio from that same file with the bundled FFmpeg binary and sends the video followed by its MP3. Carousel photos are skipped; each carousel video gets its own audio extraction. Missing audio tracks or MP3s over Telegram's 49 MB limit are reported without blocking video delivery.
+
+The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3` with Asia/Colombo timestamps. Telegram limits each upload to 49 MB. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
 
 The bot limits concurrent downloads, applies a per-user request limit, and stops stalled downloads after five minutes. Logs are written to `bot.log` with automatic rotation.
 

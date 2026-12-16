@@ -5,16 +5,19 @@ import logging
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import uuid
 import urllib.request
-import urllib.error
 import threading
+from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import yt_dlp
 import imageio_ffmpeg
@@ -22,7 +25,7 @@ from dotenv import load_dotenv
 from telegram import (
     Update,
     InputMediaPhoto,
-    InputMediaVideo,
+    BotCommand,
 )
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
@@ -71,6 +74,14 @@ class DownloadTooLarge(Exception):
     pass
 
 
+class NoAudioTrack(Exception):
+    pass
+
+
+class AudioExtractionError(Exception):
+    pass
+
+
 SUPPORTED_DOMAINS = (
     "instagram.com",
     "www.instagram.com",
@@ -87,6 +98,8 @@ MEDIA_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp",
     ".mp3", ".m4a"
 }
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 logger = logging.getLogger("media_downloader_bot")
 
@@ -121,62 +134,151 @@ QUALITY_FORMATS = {
 
 MESSAGES = {
     "en": {
-        "choose_quality": "Choose download quality:",
-        "quality_set": "Quality set to {quality}.",
-        "choose_language": "Choose language:",
-        "private": "This post is private or restricted.",
-        "deleted": "This post was deleted or is no longer available.",
-        "unsupported": "This post is unsupported or unavailable.",
-        "processing": "Processing your media...",
-        "completed": "Download completed!",
-        "too_large": "File too large to send:",
-        "no_history": "No download history yet.",
-        "history_title": "Recent downloads:",
-        "settings": "Choose a setting:",
-        "timeout": "The download timed out. Please try again.",
-        "links_skipped": "I'll process the first {limit} links. Please send the other {count} separately.",
-        "rate_limited": "You've reached 5 download requests per minute. Try again in {seconds} seconds.",
-        "cancel_requested": "Cancellation requested. Stopping the current download...",
+        "welcome": "Hi! Send a public Instagram or TikTok link to download media.",
+        "home_quality": "🎞 Quality",
+        "home_language": "🌐 Language",
+        "home_history": "📊 History",
+        "home_help": "❔ Help",
+        "back": "⬅ Back",
+        "quality_title": "Choose video quality and audio preference:",
+        "quality_best": "Best Available",
+        "language_title": "Choose your language:",
+        "quality_set": "Quality: {quality}",
+        "audio_on": "Audio: On ✓",
+        "audio_off": "Audio: Off ✓",
+        "language_en": "English ✓",
+        "language_ta": "தமிழ்",
+        "cancel_button": "⛔ Cancel batch",
+        "cancel_requested": "Cancellation requested.",
         "cancelled": "Download batch cancelled.",
-        "retrying_360": "A file exceeded Telegram's 49 MB limit. Retrying at 360p...",
-        "file_too_large": "This file is over Telegram's 49 MB limit. Choose a lower quality with /quality, then resend the link.",
-        "uploading": "Uploading {count} media file(s)...",
-        "upload_success": "Sent {count} file(s).",
-        "upload_failed": "Download finished, but Telegram could not upload the file.",
-        "platform_busy": "The platform is busy or rate-limiting requests. Please try again later.",
-        "failed": "Couldn't download this. Check that the link opens in your browser, then send it again.",
+        "cancelled_sent": "Download batch cancelled. {count} file(s) were already sent.",
+        "processing": "Getting ready...",
+        "downloading": "Downloading: {percent}%",
+        "preparing": "Preparing media and audio...",
+        "preparing_media": "Preparing media...",
+        "uploading": "Uploading {count} file(s)...",
+        "completed": "Done! Sent {count} file(s).",
+        "no_media": "No downloadable media was found. Check that the public link opens in your browser.",
+        "no_links": "Send a public Instagram or TikTok link to download media.",
+        "unsupported_link": "That link is not from Instagram or TikTok. Send a supported public link.",
+        "private": "This post appears private or login-restricted. Try a public post, or configure valid cookies and restrict bot access.",
+        "deleted": "This post may have been deleted or is unavailable. Check that the link opens in your browser.",
+        "unsupported": "This media format is not supported. Try a public Reel, post, or TikTok video.",
+        "timeout": "The download took too long. Try a shorter video or lower quality.",
+        "platform_busy": "The platform is rate-limiting requests. Wait a little and try again.",
+        "failed": "Couldn't download this media. Check the link in your browser and try again.",
+        "rate_limited": "You've reached 5 download requests per minute. Try again in {seconds} seconds.",
+        "links_skipped": "I'll process the first {limit} links. Please send the remaining {count} separately.",
+        "retrying_360": "The file exceeds Telegram's 49 MB limit. Retrying at 360p...",
+        "file_too_large": "This file exceeds Telegram's 49 MB upload limit. Choose a lower quality with /quality and resend the link.",
+        "audio_missing": "No audio track was found in {title}; sending the video only.",
+        "audio_extract_failed": "Couldn't extract audio from {title}; sending the video only.",
+        "audio_too_large": "The MP3 for {title} exceeds Telegram's 49 MB limit; the video will still be sent.",
+        "audio_upload_failed": "Couldn't send the MP3 for {title}; the video was sent.",
+        "video_upload_failed": "Couldn't send {title}. Check the file size and try a lower quality.",
+        "photo_upload_failed": "Couldn't send {title}. The photo may exceed Telegram's upload limit.",
+        "upload_failed": "Media downloaded, but Telegram couldn't upload it. Try a smaller quality.",
+        "no_history": "No download history yet. Send a public media link to get started.",
+        "history_title": "Recent downloads:",
+        "history_entry": "• {platform} · {status} · {local_time}\n{url}",
+        "status_success": "Completed",
+        "status_cancelled": "Cancelled",
+        "status_timeout": "Timed out",
+        "status_too_large": "Too large",
+        "status_platform_busy": "Platform busy",
+        "status_private": "Private/restricted",
+        "status_deleted": "Unavailable",
+        "status_unavailable": "Unavailable",
+        "status_unsupported": "Unsupported",
+        "status_failed": "Failed",
+        "status_downloaded_not_sent": "Downloaded, not sent",
+        "unexpected_error": "Something went wrong. Please try again.",
+        "unauthorized": "This bot is not available for your account.",
+        "cancel_inactive": "This download is no longer active.",
+        "help_text": (
+            "Send a public Instagram or TikTok link. The bot supports Reels, posts, "
+            "carousels and TikTok videos.\n\n"
+            "Use Quality to choose 360p, 720p, 1080p or Best. Audio extraction can "
+            "be turned on or off there. Each Telegram upload must be 49 MB or less. "
+            "Private or restricted posts may not be available."
+        ),
     },
     "ta": {
-        "choose_quality": "பதிவிறக்க தரத்தை தேர்வு செய்யவும்:",
-        "quality_set": "தரம் {quality} ஆக அமைக்கப்பட்டது.",
-        "choose_language": "மொழியை தேர்வு செய்யவும்:",
-        "private": "இந்த பதிவு தனிப்பட்டதாக உள்ளது அல்லது அணுகல் முடியாது.",
-        "deleted": "இந்த பதிவு நீக்கப்பட்டது அல்லது இனி கிடைக்காது.",
-        "unsupported": "இந்த பதிவின் வடிவம் ஆதரிக்கப்படவில்லை அல்லது கிடைக்கவில்லை.",
-        "processing": "மீடியாவை செயலாக்குகிறோம்...",
-        "completed": "பதிவிறக்கம் முடிந்தது!",
-        "too_large": "அனுப்ப முடியாத அளவிற்கு பெரிய கோப்பு:",
-        "no_history": "இன்னும் பதிவிறக்க வரலாறு இல்லை.",
-        "history_title": "சமீபத்திய பதிவிறக்கங்கள்:",
-        "settings": "அமைப்பை தேர்வு செய்யவும்:",
-        "timeout": "பதிவிறக்கம் நேரம் முடிந்தது. மீண்டும் முயற்சிக்கவும்.",
-        "links_skipped": "முதல் {limit} இணைப்புகளை மட்டும் பதிவிறக்குகிறேன். மீதமுள்ள {count} இணைப்புகளை தனியாக அனுப்பவும்.",
-        "rate_limited": "ஒரு நிமிடத்தில் 5 பதிவிறக்க கோரிக்கைகள் முடிந்துவிட்டன. {seconds} விநாடிகளில் மீண்டும் முயற்சிக்கவும்.",
-        "cancel_requested": "ரத்து கோரிக்கை பெறப்பட்டது. பதிவிறக்கம் நிறுத்தப்படுகிறது...",
+        "welcome": "வணக்கம்! பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பி மீடியாவைப் பதிவிறக்கவும்.",
+        "home_quality": "🎞 தரம்",
+        "home_language": "🌐 மொழி",
+        "home_history": "📊 வரலாறு",
+        "home_help": "❔ உதவி",
+        "back": "⬅ பின்னால்",
+        "quality_title": "வீடியோ தரத்தையும் ஆடியோ விருப்பத்தையும் தேர்வு செய்யவும்:",
+        "quality_best": "கிடைக்கும் சிறந்த தரம்",
+        "language_title": "மொழியைத் தேர்வு செய்யவும்:",
+        "quality_set": "தரம்: {quality}",
+        "audio_on": "ஆடியோ: இயக்கு ✓",
+        "audio_off": "ஆடியோ: முடக்கு ✓",
+        "language_en": "English",
+        "language_ta": "தமிழ் ✓",
+        "cancel_button": "⛔ தொகுப்பை ரத்து செய்",
+        "cancel_requested": "ரத்து கோரிக்கை பெறப்பட்டது.",
         "cancelled": "பதிவிறக்கத் தொகுப்பு ரத்து செய்யப்பட்டது.",
-        "retrying_360": "கோப்பு 49 MB-ஐ கடந்தது. 360p-ல் மீண்டும் முயற்சிக்கிறேன்...",
-        "file_too_large": "இந்த கோப்பு Telegram-ன் 49 MB வரம்பை கடந்தது. /quality மூலம் குறைந்த தரத்தைத் தேர்வு செய்து மீண்டும் அனுப்பவும்.",
-        "uploading": "{count} மீடியா கோப்புகள் அனுப்பப்படுகின்றன...",
-        "upload_success": "{count} கோப்புகள் அனுப்பப்பட்டன.",
-        "upload_failed": "பதிவிறக்கம் முடிந்தது, ஆனால் Telegram-க்கு கோப்பை அனுப்ப முடியவில்லை.",
-        "platform_busy": "தளம் தற்போது செயல்பாட்டில் உள்ளது அல்லது கோரிக்கைகளை கட்டுப்படுத்துகிறது. பின்னர் முயற்சிக்கவும்.",
-        "failed": "பதிவிறக்க முடியவில்லை. இணைப்பு browser-ல் திறக்கிறதா சரிபார்த்து மீண்டும் அனுப்பவும்.",
+        "cancelled_sent": "பதிவிறக்கத் தொகுப்பு ரத்து செய்யப்பட்டது. ஏற்கனவே {count} கோப்புகள் அனுப்பப்பட்டன.",
+        "processing": "தயாராகிறது...",
+        "downloading": "பதிவிறக்கம்: {percent}%",
+        "preparing": "மீடியாவையும் ஆடியோவையும் தயார் செய்கிறோம்...",
+        "preparing_media": "மீடியாவைத் தயார் செய்கிறோம்...",
+        "uploading": "{count} கோப்புகள் அனுப்பப்படுகின்றன...",
+        "completed": "முடிந்தது! {count} கோப்புகள் அனுப்பப்பட்டன.",
+        "no_media": "பதிவிறக்கக்கூடிய மீடியா கிடைக்கவில்லை. பொதுவான இணைப்பு browser-ல் திறக்கிறதா பார்க்கவும்.",
+        "no_links": "பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பவும்.",
+        "unsupported_link": "இந்த இணைப்பு Instagram அல்லது TikTok-ஐச் சேர்ந்ததல்ல. ஆதரிக்கப்படும் பொதுவான இணைப்பை அனுப்பவும்.",
+        "private": "இந்த பதிவு தனிப்பட்டதாகவோ உள்நுழைவு தேவைப்படுவதாகவோ இருக்கலாம். பொதுப் பதிவை முயற்சிக்கவும் அல்லது சரியான cookies அமைக்கவும்.",
+        "deleted": "இந்த பதிவு நீக்கப்பட்டிருக்கலாம் அல்லது கிடைக்கவில்லை. இணைப்பு browser-ல் திறக்கிறதா பார்க்கவும்.",
+        "unsupported": "இந்த மீடியா வடிவம் ஆதரிக்கப்படவில்லை. பொதுவான Reel, post அல்லது TikTok வீடியோவை முயற்சிக்கவும்.",
+        "timeout": "பதிவிறக்கத்திற்கு அதிக நேரம் ஆனது. குறுகிய வீடியோ அல்லது குறைந்த தரத்தை முயற்சிக்கவும்.",
+        "platform_busy": "தளம் கோரிக்கைகளை கட்டுப்படுத்துகிறது. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.",
+        "failed": "மீடியாவைப் பதிவிறக்க முடியவில்லை. இணைப்பை browser-ல் சரிபார்த்து மீண்டும் முயற்சிக்கவும்.",
+        "rate_limited": "ஒரு நிமிடத்தில் 5 பதிவிறக்க கோரிக்கைகள் முடிந்துவிட்டன. {seconds} விநாடிகளில் மீண்டும் முயற்சிக்கவும்.",
+        "links_skipped": "முதல் {limit} இணைப்புகளைச் செயல்படுத்துகிறேன். மீதமுள்ள {count} இணைப்புகளைத் தனியாக அனுப்பவும்.",
+        "retrying_360": "கோப்பு Telegram-ன் 49 MB வரம்பை மீறுகிறது. 360p-ல் மீண்டும் முயற்சிக்கிறேன்...",
+        "file_too_large": "இந்த கோப்பு Telegram-ன் 49 MB பதிவேற்ற வரம்பை மீறுகிறது. /quality மூலம் குறைந்த தரத்தைத் தேர்ந்தெடுத்து மீண்டும் அனுப்பவும்.",
+        "audio_missing": "{title} வீடியோவில் ஆடியோ இல்லை; வீடியோவை மட்டும் அனுப்புகிறேன்.",
+        "audio_extract_failed": "{title} வீடியோவிலிருந்து ஆடியோ எடுக்க முடியவில்லை; வீடியோவை மட்டும் அனுப்புகிறேன்.",
+        "audio_too_large": "{title} வீடியோவின் MP3 Telegram-ன் 49 MB வரம்பை மீறுகிறது; வீடியோ அனுப்பப்படும்.",
+        "audio_upload_failed": "{title} வீடியோவின் MP3-ஐ அனுப்ப முடியவில்லை; வீடியோ அனுப்பப்பட்டது.",
+        "video_upload_failed": "{title}-ஐ அனுப்ப முடியவில்லை. கோப்பு அளவைச் சரிபார்த்து குறைந்த தரத்தை முயற்சிக்கவும்.",
+        "photo_upload_failed": "{title} படத்தை அனுப்ப முடியவில்லை. Telegram வரம்பை மீறியிருக்கலாம்.",
+        "upload_failed": "மீடியா பதிவிறக்கப்பட்டது, ஆனால் Telegram-க்கு அனுப்ப முடியவில்லை. குறைந்த தரத்தை முயற்சிக்கவும்.",
+        "no_history": "பதிவிறக்க வரலாறு இல்லை. தொடங்க பொதுவான மீடியா இணைப்பை அனுப்பவும்.",
+        "history_title": "சமீபத்திய பதிவிறக்கங்கள்:",
+        "history_entry": "• {platform} · {status} · {local_time}\n{url}",
+        "status_success": "முடிந்தது",
+        "status_cancelled": "ரத்து செய்யப்பட்டது",
+        "status_timeout": "நேரம் முடிந்தது",
+        "status_too_large": "அளவு அதிகம்",
+        "status_platform_busy": "தளம் busy",
+        "status_private": "தனிப்பட்டது/கட்டுப்பாடு",
+        "status_deleted": "கிடைக்கவில்லை",
+        "status_unavailable": "கிடைக்கவில்லை",
+        "status_unsupported": "ஆதரிக்கப்படவில்லை",
+        "status_failed": "தோல்வி",
+        "status_downloaded_not_sent": "பதிவிறக்கம் ஆனது, அனுப்பப்படவில்லை",
+        "unexpected_error": "ஏதோ தவறு ஏற்பட்டது. மீண்டும் முயற்சிக்கவும்.",
+        "unauthorized": "இந்த bot உங்கள் கணக்கிற்கு அனுமதிக்கப்படவில்லை.",
+        "cancel_inactive": "இந்த பதிவிறக்கம் இனி செயலில் இல்லை.",
+        "help_text": (
+            "பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பவும். Reels, posts, "
+            "carousels மற்றும் TikTok வீடியோக்கள் ஆதரிக்கப்படுகின்றன.\n\n"
+            "தரம் பகுதியில் 360p, 720p, 1080p அல்லது Best தேர்வு செய்யலாம்; "
+            "ஆடியோ எடுப்பதையும் அங்கே இயக்க/முடக்கலாம். ஒவ்வொரு கோப்பும் "
+            "Telegram-ன் 49 MB வரம்புக்குள் இருக்க வேண்டும். தனிப்பட்ட பதிவுகள் "
+            "கிடைக்காமல் போகலாம்."
+        ),
     },
 }
 
 
 def init_database():
-    with sqlite3.connect(HISTORY_DB) as connection:
+    with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
@@ -184,10 +286,19 @@ def init_database():
             CREATE TABLE IF NOT EXISTS preferences (
                 user_id INTEGER PRIMARY KEY,
                 language TEXT NOT NULL DEFAULT 'en',
-                quality TEXT NOT NULL DEFAULT 'best'
+                quality TEXT NOT NULL DEFAULT 'best',
+                audio_enabled INTEGER NOT NULL DEFAULT 1
             )
             """
         )
+        preference_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(preferences)")
+        }
+        if "audio_enabled" not in preference_columns:
+            connection.execute(
+                "ALTER TABLE preferences ADD COLUMN audio_enabled "
+                "INTEGER NOT NULL DEFAULT 1"
+            )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS download_history (
@@ -208,39 +319,48 @@ def init_database():
 
 
 def get_preferences(user_id: int):
-    with sqlite3.connect(HISTORY_DB) as connection:
+    with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         connection.execute("PRAGMA busy_timeout=5000")
         row = connection.execute(
-            "SELECT language, quality FROM preferences WHERE user_id = ?",
+            "SELECT language, quality, audio_enabled "
+            "FROM preferences WHERE user_id = ?",
             (user_id,),
         ).fetchone()
-    return {"language": row[0], "quality": row[1]} if row else {"language": "en", "quality": "best"}
+    if row:
+        return {
+            "language": row[0],
+            "quality": row[1],
+            "audio_enabled": bool(row[2]),
+        }
+    return {"language": "en", "quality": "best", "audio_enabled": True}
 
 
-def set_preference(user_id: int, name: str, value: str):
+def set_preference(user_id: int, name: str, value: str | bool):
     preferences = get_preferences(user_id)
     preferences[name] = value
-    with sqlite3.connect(HISTORY_DB) as connection:
+    with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             """
-            INSERT INTO preferences (user_id, language, quality)
-            VALUES (?, ?, ?)
+            INSERT INTO preferences (user_id, language, quality, audio_enabled)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 language = excluded.language,
-                quality = excluded.quality
+                quality = excluded.quality,
+                audio_enabled = excluded.audio_enabled
             """,
             (
                 user_id,
                 preferences["language"],
                 preferences["quality"],
+                int(preferences["audio_enabled"]),
             ),
         )
 
 
 def add_history(user_id: int, url: str, status: str, file_count: int = 0):
     platform = "Instagram" if "instagram.com" in url else "TikTok"
-    with sqlite3.connect(HISTORY_DB) as connection:
+    with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
             """
@@ -264,10 +384,10 @@ def add_history(user_id: int, url: str, status: str, file_count: int = 0):
 
 
 def get_history(user_id: int, limit: int = 10):
-    with sqlite3.connect(HISTORY_DB) as connection:
+    with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         return connection.execute(
             """
-            SELECT platform, status, file_count, created_at
+            SELECT platform, status, file_count, created_at, url
             FROM download_history
             WHERE user_id = ?
             ORDER BY id DESC
@@ -275,6 +395,93 @@ def get_history(user_id: int, limit: int = 10):
             """,
             (user_id, limit),
         ).fetchall()
+
+
+def format_history_time(created_at: str) -> str:
+    timestamp = datetime.fromisoformat(created_at)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    local_timestamp = timestamp.astimezone(ZoneInfo("Asia/Colombo"))
+    return local_timestamp.strftime("%d %b, %I:%M %p")
+
+
+def history_status_label(status: str, language: str) -> str:
+    return MESSAGES[language].get(
+        f"status_{status}",
+        status.replace("_", " ").title(),
+    )
+
+
+def home_keyboard(language: str) -> InlineKeyboardMarkup:
+    messages = MESSAGES[language]
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(messages["home_quality"], callback_data="menu:quality"),
+            InlineKeyboardButton(messages["home_language"], callback_data="menu:language"),
+        ],
+        [
+            InlineKeyboardButton(messages["home_history"], callback_data="menu:history"),
+            InlineKeyboardButton(messages["home_help"], callback_data="menu:help"),
+        ],
+    ])
+
+
+def back_keyboard(language: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(MESSAGES[language]["back"], callback_data="menu:home")
+    ]])
+
+
+def quality_keyboard(preferences: dict, language: str) -> InlineKeyboardMarkup:
+    messages = MESSAGES[language]
+    quality_options = [
+        ("360", "360p"),
+        ("720", "720p"),
+        ("1080", "1080p"),
+        ("best", messages["quality_best"]),
+    ]
+    buttons = [
+        InlineKeyboardButton(
+            f"{'✓ ' if preferences['quality'] == value else ''}{label}",
+            callback_data=f"quality:{value}",
+        )
+        for value, label in quality_options
+    ]
+    audio_text = messages["audio_on"] if preferences["audio_enabled"] else messages["audio_off"]
+    return InlineKeyboardMarkup([
+        buttons[:2],
+        buttons[2:],
+        [InlineKeyboardButton(audio_text, callback_data="audio:toggle")],
+        [InlineKeyboardButton(messages["back"], callback_data="menu:home")],
+    ])
+
+
+def language_keyboard(language: str) -> InlineKeyboardMarkup:
+    messages = MESSAGES[language]
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(messages["language_en"], callback_data="language:en"),
+            InlineKeyboardButton(messages["language_ta"], callback_data="language:ta"),
+        ],
+        [InlineKeyboardButton(messages["back"], callback_data="menu:home")],
+    ])
+
+
+def history_view(user_id: int, language: str) -> str:
+    rows = get_history(user_id)
+    if not rows:
+        return MESSAGES[language]["no_history"]
+
+    messages = MESSAGES[language]
+    lines = [messages["history_title"]]
+    for platform, status, _, created_at, url in rows:
+        lines.append(messages["history_entry"].format(
+            platform=platform,
+            status=history_status_label(status, language),
+            local_time=format_history_time(created_at),
+            url=url,
+        ))
+    return "\n\n".join(lines)
 
 
 def rate_limit_retry_after(user_id: int) -> int:
@@ -375,15 +582,13 @@ def download_media(
                 item_index = status.get("info_dict", {}).get("playlist_index")
                 item_count = status.get("info_dict", {}).get("n_entries")
                 if isinstance(item_index, int) and isinstance(item_count, int) and item_count > 0:
-                    progress["percent"] = round(
-                        ((item_index - 1) * 100 + item_percent) / item_count,
-                        1,
-                    )
-                else:
-                    progress["percent"] = item_percent
+                    item_percent = ((item_index - 1) * 100 + item_percent) / item_count
+                base = progress.get("base", 0)
+                span = progress.get("span", 100)
+                candidate = round(base + item_percent * span / 100, 1)
+                progress["percent"] = max(progress.get("percent", 0), candidate)
                 progress["active"] = True
             elif status.get("status") == "finished":
-                progress["percent"] = 100
                 progress["active"] = False
 
         options["progress_hooks"] = [progress_hook]
@@ -402,6 +607,128 @@ def download_media(
     ]
 
     return sorted(files, key=lambda file: file.name)
+
+
+def media_title(file: Path) -> str:
+    title = re.sub(r"_\d+$", "", file.stem).replace("_", " ").strip()
+    return title or file.stem
+
+
+def extract_audio_mp3(
+    video_file: Path,
+    output_folder: str,
+    cancel_event: threading.Event,
+) -> Path:
+    title = media_title(video_file)
+    audio_file = Path(output_folder) / f"{video_file.stem}_{uuid.uuid4().hex[:8]}.mp3"
+    command = [
+        FFMPEG_EXECUTABLE,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(video_file),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        "-metadata",
+        f"title={title}",
+        str(audio_file),
+    ]
+
+    with tempfile.TemporaryFile() as error_output:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=error_output,
+        )
+        started = time.monotonic()
+        try:
+            while process.poll() is None:
+                if cancel_event.is_set():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    raise DownloadCancelled("Audio extraction cancelled")
+                if time.monotonic() - started > DOWNLOAD_TIMEOUT_SECONDS:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    raise DownloadTimedOut("Audio extraction timed out")
+                time.sleep(0.2)
+        except Exception:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            audio_file.unlink(missing_ok=True)
+            raise
+
+        error_output.seek(0)
+        error_text = error_output.read().decode("utf-8", errors="replace")
+        if process.returncode:
+            audio_file.unlink(missing_ok=True)
+            if any(
+                phrase in error_text.lower()
+                for phrase in ("matches no streams", "does not contain any stream", "no audio stream")
+            ):
+                raise NoAudioTrack("The media file has no audio stream")
+            raise AudioExtractionError(error_text[-2000:] or "FFmpeg audio extraction failed")
+
+    if not audio_file.is_file() or audio_file.stat().st_size == 0:
+        audio_file.unlink(missing_ok=True)
+        raise AudioExtractionError("FFmpeg produced an empty MP3")
+    return audio_file
+
+
+async def prepare_audio_files(
+    files: list[Path],
+    output_folder: str,
+    audio_enabled: bool,
+    cancel_event: threading.Event,
+) -> dict[Path, tuple[str, Path | None]]:
+    if not audio_enabled:
+        return {}
+
+    audio_folder = Path(output_folder) / "audio"
+    audio_folder.mkdir(exist_ok=True)
+    audio_files = {}
+    for file in files:
+        if file.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        if cancel_event.is_set():
+            raise DownloadCancelled("Audio preparation cancelled")
+        try:
+            audio_file = await asyncio.to_thread(
+                extract_audio_mp3,
+                file,
+                str(audio_folder),
+                cancel_event,
+            )
+            audio_files[file] = ("ready", audio_file)
+        except NoAudioTrack:
+            audio_files[file] = ("no_audio", None)
+        except DownloadCancelled:
+            raise
+        except DownloadTimedOut:
+            logger.warning("Audio extraction timed out for %s", file.name)
+            audio_files[file] = ("failed", None)
+        except Exception:
+            logger.exception("Could not extract audio from %s", file.name)
+            audio_files[file] = ("failed", None)
+    return audio_files
 
 
 async def download_attempt(
@@ -458,9 +785,12 @@ async def download_attempt(
             if percent != last_percent:
                 try:
                     await status.edit_text(
-                        f"⏳ {MESSAGES[language]['processing']} {percent}%",
+                        f"⏳ {MESSAGES[language]['downloading'].format(percent=percent)}",
                         reply_markup=InlineKeyboardMarkup([
-                            [InlineKeyboardButton("⛔ Cancel", callback_data=f"cancel:{job_id}")]
+                            [InlineKeyboardButton(
+                                MESSAGES[language]["cancel_button"],
+                                callback_data=f"cancel:{job_id}",
+                            )]
                         ]),
                     )
                 except TelegramError as error:
@@ -503,7 +833,10 @@ async def download_with_size_fallback(
         await status.edit_text(
             f"↘️ {MESSAGES[language]['retrying_360']}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⛔ Cancel batch", callback_data=f"cancel:{job_id}")]
+                [InlineKeyboardButton(
+                    MESSAGES[language]["cancel_button"],
+                    callback_data=f"cancel:{job_id}",
+                )]
             ]),
         )
         retry_folder = str(Path(folder) / "retry_360")
@@ -512,7 +845,7 @@ async def download_with_size_fallback(
             url,
             retry_folder,
             "360",
-            {"percent": 0},
+            {"percent": 50, "base": 50, "span": 50},
             job,
             status,
             language,
@@ -520,6 +853,8 @@ async def download_with_size_fallback(
         )
 
     try:
+        progress["base"] = 0
+        progress["span"] = 50 if quality != "360" else 100
         files = await download_attempt(
             url,
             folder,
@@ -541,6 +876,7 @@ async def download_with_size_fallback(
         files = await retry_at_360()
         if not files:
             raise DownloadTooLarge("No file under Telegram's size limit was available") from error
+        progress["percent"] = 100
         return files
 
     if quality != "360" and any(
@@ -548,117 +884,51 @@ async def download_with_size_fallback(
     ):
         retry_files = await retry_at_360()
         if retry_files:
+            progress["percent"] = 100
             return retry_files
+    progress["percent"] = 100
     return files
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     language = get_preferences(update.effective_user.id)["language"]
-    welcome = """👋 Welcome to Media Downloader!
-
-Download your favourite public media.
-
-📸 Instagram
-   • Reels
-   • Posts
-   • Carousel
-
-🎵 TikTok
-   • Videos
-   • Best Available Quality
-
-━━━━━━━━━━━━━━━━━━
-⚡ Fast & Easy Downloads
-
-Send one or more media links."""
-    if language == "ta":
-        welcome = """👋 Media Downloader-க்கு வரவேற்கிறோம்!
-
-உங்களுக்குப் பிடித்த பொதுவான மீடியாவை பதிவிறக்குங்கள்.
-
-📸 Instagram
-   • Reels
-   • Posts
-   • Carousel
-
-🎵 TikTok
-   • வீடியோக்கள்
-   • கிடைக்கும் சிறந்த தரம்
-
-━━━━━━━━━━━━━━━━━━
-⚡ வேகமான & எளிய பதிவிறக்கம்
-
-ஒரு அல்லது பல மீடியா இணைப்புகளை அனுப்புங்கள்."""
-
-    keyboard = [
-        [
-            InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
-            InlineKeyboardButton("🌐 Language", callback_data="menu:language"),
-        ],
-        [InlineKeyboardButton("📊 Download History", callback_data="menu:history")],
-    ]
     await update.effective_message.reply_text(
-        welcome,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        f"👋 {MESSAGES[language]['welcome']}",
+        reply_markup=home_keyboard(language),
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    language = get_preferences(update.effective_user.id)["language"]
     await update.effective_message.reply_text(
-        "Send a public Instagram or TikTok URL to download it.\n\n"
-        "• Instagram posts, reels, and TikTok videos are supported\n"
-        "• Private and restricted posts may not download\n"
-        "• Send up to 5 links in one message\n"
-        "• Telegram limits each uploaded file to 49 MB\n"
-        "• Use /quality to change quality\n"
-        "• Use /language for Tamil or English\n"
-        "• Use /history to view recent downloads"
+        MESSAGES[language]["help_text"],
+        reply_markup=back_keyboard(language),
     )
 
 
 async def quality_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [
-        [
-            InlineKeyboardButton("360p", callback_data="quality:360"),
-            InlineKeyboardButton("720p", callback_data="quality:720"),
-        ],
-        [
-            InlineKeyboardButton("1080p", callback_data="quality:1080"),
-            InlineKeyboardButton("Best Available", callback_data="quality:best"),
-        ],
-    ]
-    language = get_preferences(update.effective_user.id)["language"]
+    preferences = get_preferences(update.effective_user.id)
+    language = preferences["language"]
     await update.effective_message.reply_text(
-        MESSAGES[language]["choose_quality"],
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        MESSAGES[language]["quality_title"],
+        reply_markup=quality_keyboard(preferences, language),
     )
 
 
 async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [
-        [
-            InlineKeyboardButton("English", callback_data="language:en"),
-            InlineKeyboardButton("தமிழ்", callback_data="language:ta"),
-        ]
-    ]
     language = get_preferences(update.effective_user.id)["language"]
     await update.effective_message.reply_text(
-        MESSAGES[language]["choose_language"],
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        MESSAGES[language]["language_title"],
+        reply_markup=language_keyboard(language),
     )
 
 
 async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     language = get_preferences(update.effective_user.id)["language"]
-    rows = get_history(update.effective_user.id)
-    if not rows:
-        await update.effective_message.reply_text(MESSAGES[language]["no_history"])
-        return
-
-    lines = [MESSAGES[language]["history_title"]]
-    for platform, status, file_count, created_at in rows:
-        lines.append(f"• {platform} | {status} | {file_count} file(s) | {created_at}")
-    await update.effective_message.reply_text("\n".join(lines))
+    await update.effective_message.reply_text(
+        history_view(update.effective_user.id, language),
+        reply_markup=back_keyboard(language),
+    )
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -668,7 +938,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         job_id = query.data.partition(":")[2]
         job = active_downloads.get(job_id)
         if not job or job["user_id"] != user_id:
-            await query.answer("This download is no longer active.", show_alert=True)
+            language = get_preferences(user_id)["language"]
+            await query.answer(
+                MESSAGES[language]["cancel_inactive"],
+                show_alert=True,
+            )
             return
         job["cancel_event"].set()
         job["cancel_async"].set()
@@ -679,126 +953,225 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
     if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
-        await query.edit_message_text("This bot is not available for your account.")
+        language = get_preferences(user_id)["language"]
+        await query.edit_message_text(MESSAGES[language]["unauthorized"])
         return
     action, value = query.data.split(":", 1)
+    preferences = get_preferences(user_id)
+    language = preferences["language"]
 
     if action == "menu":
-        if value == "settings":
-            keyboard = [
-                [
-                    InlineKeyboardButton("360p", callback_data="quality:360"),
-                    InlineKeyboardButton("720p", callback_data="quality:720"),
-                ],
-                [
-                    InlineKeyboardButton("1080p", callback_data="quality:1080"),
-                    InlineKeyboardButton("Best", callback_data="quality:best"),
-                ],
-            ]
-            language = get_preferences(user_id)["language"]
+        if value == "home":
             await query.edit_message_text(
-                MESSAGES[language]["choose_quality"],
-                reply_markup=InlineKeyboardMarkup(keyboard),
+                f"👋 {MESSAGES[language]['welcome']}",
+                reply_markup=home_keyboard(language),
+            )
+        elif value == "quality":
+            await query.edit_message_text(
+                MESSAGES[language]["quality_title"],
+                reply_markup=quality_keyboard(preferences, language),
             )
         elif value == "language":
-            keyboard = [
-                [
-                    InlineKeyboardButton("English", callback_data="language:en"),
-                    InlineKeyboardButton("தமிழ்", callback_data="language:ta"),
-                ]
-            ]
             await query.edit_message_text(
-                "Choose language:",
-                reply_markup=InlineKeyboardMarkup(keyboard),
+                MESSAGES[language]["language_title"],
+                reply_markup=language_keyboard(language),
             )
         elif value == "history":
-            language = get_preferences(user_id)["language"]
-            rows = get_history(user_id)
-            if not rows:
-                text = MESSAGES[language]["no_history"]
-            else:
-                lines = [MESSAGES[language]["history_title"]]
-                for platform, status, file_count, created_at in rows:
-                    lines.append(f"• {platform} | {status} | {file_count} file(s) | {created_at}")
-                text = "\n".join(lines)
-            await query.edit_message_text(text)
+            await query.edit_message_text(
+                history_view(user_id, language),
+                reply_markup=back_keyboard(language),
+            )
+        elif value == "help":
+            await query.edit_message_text(
+                MESSAGES[language]["help_text"],
+                reply_markup=back_keyboard(language),
+            )
     elif action == "quality":
         set_preference(user_id, "quality", value)
-        language = get_preferences(user_id)["language"]
-        label = "Best Available" if value == "best" else f"{value}p"
+        preferences = get_preferences(user_id)
+        language = preferences["language"]
+        label = MESSAGES[language]["quality_best"] if value == "best" else f"{value}p"
         await query.edit_message_text(
-            MESSAGES[language]["quality_set"].format(quality=label)
+            f"{MESSAGES[language]['quality_title']}\n"
+            f"{MESSAGES[language]['quality_set'].format(quality=label)}",
+            reply_markup=quality_keyboard(preferences, language),
+        )
+    elif action == "audio":
+        set_preference(user_id, "audio_enabled", not preferences["audio_enabled"])
+        preferences = get_preferences(user_id)
+        language = preferences["language"]
+        await query.edit_message_text(
+            MESSAGES[language]["quality_title"],
+            reply_markup=quality_keyboard(preferences, language),
         )
     elif action == "language":
         set_preference(user_id, "language", value)
+        language = value
         await query.edit_message_text(
-            "Language set to English." if value == "en" else "மொழி தமிழாக அமைக்கப்பட்டது."
+            MESSAGES[language]["language_title"],
+            reply_markup=language_keyboard(language),
         )
 
 
 async def send_media_files(
     update: Update,
     files: list[Path],
-    cancel_event: threading.Event | None = None,
+    audio_files: dict[Path, tuple[str, Path | None]],
+    language: str,
+    cancel_event: threading.Event,
 ):
+    messages = MESSAGES[language]
     sent_count = 0
-    image_and_video = [
-        file for file in files
-        if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mkv", ".webm", ".mov"}
-    ]
-    documents = [file for file in files if file not in image_and_video]
+    index = 0
+    while index < len(files):
+        if cancel_event.is_set():
+            break
+        file = files[index]
+        suffix = file.suffix.lower()
+        title = media_title(file)
 
-    for start in range(0, len(image_and_video), 10):
-        if cancel_event and cancel_event.is_set():
-            return sent_count
-        batch = image_and_video[start:start + 10]
-        handles = []
-        media = []
-        try:
-            for file in batch:
-                handle = file.open("rb")
-                handles.append(handle)
-                if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                    media.append(InputMediaPhoto(handle))
-                else:
-                    media.append(InputMediaVideo(handle))
-            await update.effective_message.reply_media_group(media=media)
-            sent_count += len(batch)
-        except (BadRequest, NetworkError, TelegramError) as media_error:
-            logger.warning("Media group delivery failed; using fallbacks: %s", media_error)
-            for file in batch:
-                if cancel_event and cancel_event.is_set():
-                    return sent_count
+        if suffix in IMAGE_EXTENSIONS:
+            photo_batch = []
+            while (
+                index < len(files)
+                and len(photo_batch) < 10
+                and files[index].suffix.lower() in IMAGE_EXTENSIONS
+            ):
+                photo_batch.append(files[index])
+                index += 1
+            for photo in photo_batch:
+                if photo.stat().st_size > MAX_FILE_SIZE:
+                    await update.effective_message.reply_text(messages["file_too_large"])
+            photo_batch = [
+                photo for photo in photo_batch
+                if photo.stat().st_size <= MAX_FILE_SIZE
+            ]
+            if not photo_batch:
+                continue
+            if len(photo_batch) > 1:
+                handles = []
                 try:
-                    with file.open("rb") as handle:
-                        if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                            await update.effective_message.reply_photo(photo=handle)
-                        else:
-                            await update.effective_message.reply_video(video=handle)
+                    media = []
+                    for photo in photo_batch:
+                        handle = photo.open("rb")
+                        handles.append(handle)
+                        media.append(InputMediaPhoto(handle))
+                    await update.effective_message.reply_media_group(media=media)
+                    sent_count += len(photo_batch)
+                except (BadRequest, NetworkError, TelegramError) as error:
+                    logger.warning("Could not send photo album: %s", error)
+                    for photo in photo_batch:
+                        if cancel_event.is_set():
+                            break
+                        try:
+                            with photo.open("rb") as handle:
+                                await update.effective_message.reply_photo(photo=handle)
+                            sent_count += 1
+                        except (BadRequest, NetworkError, TelegramError):
+                            try:
+                                with photo.open("rb") as handle:
+                                    await update.effective_message.reply_document(document=handle)
+                                sent_count += 1
+                            except (BadRequest, NetworkError, TelegramError) as send_error:
+                                logger.warning("Could not send photo %s: %s", photo.name, send_error)
+                                await update.effective_message.reply_text(
+                                    messages["photo_upload_failed"].format(
+                                        title=media_title(photo)
+                                    )
+                                )
+                finally:
+                    for handle in handles:
+                        handle.close()
+            else:
+                photo = photo_batch[0]
+                try:
+                    with photo.open("rb") as handle:
+                        await update.effective_message.reply_photo(photo=handle)
                     sent_count += 1
-                except (BadRequest, NetworkError, TelegramError):
+                except (BadRequest, NetworkError, TelegramError) as error:
+                    logger.warning("Could not send photo %s: %s", photo.name, error)
                     try:
-                        with file.open("rb") as handle:
+                        with photo.open("rb") as handle:
                             await update.effective_message.reply_document(document=handle)
                         sent_count += 1
-                    except (BadRequest, NetworkError, TelegramError) as document_error:
-                        logger.warning("Could not send %s: %s", file.name, document_error)
-        finally:
-            for handle in handles:
-                handle.close()
+                    except (BadRequest, NetworkError, TelegramError):
+                        await update.effective_message.reply_text(
+                            messages["photo_upload_failed"].format(title=title)
+                        )
+            continue
 
-    for file in documents:
-        if cancel_event and cancel_event.is_set():
-            break
+        index += 1
+        if suffix in VIDEO_EXTENSIONS:
+            if file.stat().st_size > MAX_FILE_SIZE:
+                await update.effective_message.reply_text(messages["file_too_large"])
+                continue
+            video_sent = False
+            try:
+                with file.open("rb") as handle:
+                    await update.effective_message.reply_video(
+                        video=handle,
+                        caption=title,
+                    )
+                video_sent = True
+            except (BadRequest, NetworkError, TelegramError) as error:
+                logger.warning("Could not send video %s as video: %s", file.name, error)
+                try:
+                    with file.open("rb") as handle:
+                        await update.effective_message.reply_document(
+                            document=handle,
+                            caption=title,
+                        )
+                    video_sent = True
+                except (BadRequest, NetworkError, TelegramError) as send_error:
+                    logger.warning("Could not send video %s: %s", file.name, send_error)
+                    await update.effective_message.reply_text(
+                        messages["video_upload_failed"].format(title=title)
+                    )
+            if not video_sent:
+                continue
+            sent_count += 1
+
+            audio_state, audio_file = audio_files.get(file, ("disabled", None))
+            if audio_state == "no_audio":
+                await update.effective_message.reply_text(
+                    messages["audio_missing"].format(title=title)
+                )
+            elif audio_state == "failed":
+                await update.effective_message.reply_text(
+                    messages["audio_extract_failed"].format(title=title)
+                )
+            elif audio_file is not None:
+                if audio_file.stat().st_size > MAX_FILE_SIZE:
+                    await update.effective_message.reply_text(
+                        messages["audio_too_large"].format(title=title)
+                    )
+                elif not cancel_event.is_set():
+                    try:
+                        with audio_file.open("rb") as handle:
+                            await update.effective_message.reply_audio(
+                                audio=handle,
+                                title=title,
+                            )
+                        sent_count += 1
+                    except (BadRequest, NetworkError, TelegramError) as error:
+                        logger.warning("Could not send audio for %s: %s", file.name, error)
+                        await update.effective_message.reply_text(
+                            messages["audio_upload_failed"].format(title=title)
+                        )
+            continue
+
+        if file.stat().st_size > MAX_FILE_SIZE:
+            await update.effective_message.reply_text(messages["file_too_large"])
+            continue
         try:
             with file.open("rb") as handle:
                 await update.effective_message.reply_document(
                     document=handle,
-                    caption="🎵 Downloaded media",
+                    caption=title,
                 )
             sent_count += 1
-        except (BadRequest, NetworkError, TelegramError) as send_error:
-            logger.warning("Could not send %s: %s", file.name, send_error)
+        except (BadRequest, NetworkError, TelegramError) as error:
+            logger.warning("Could not send %s: %s", file.name, error)
 
     return sent_count
 
@@ -807,29 +1180,18 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text or ""
     all_urls = extract_supported_urls(text)
     user_id = update.effective_user.id
-    if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
-        await update.effective_message.reply_text(
-            "This bot is not available for your account."
-        )
-        return
     preferences = get_preferences(user_id)
     language = preferences["language"]
+    if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
+        await update.effective_message.reply_text(
+            MESSAGES[language]["unauthorized"]
+        )
+        return
     quality = preferences["quality"]
 
     if not all_urls:
-        if text and not text.lstrip().startswith("/"):
-            await update.effective_message.reply_text(
-                "Send a public Instagram or TikTok link, for example:\n"
-                "https://www.instagram.com/reel/...\n"
-                "https://www.tiktok.com/@user/video/..."
-                if language == "en"
-                else "Instagram அல்லது TikTok பொதுப் பதிவின் இணைப்பை அனுப்பவும்."
-            )
-        else:
-            await update.effective_message.reply_text(
-                "❌ Unsupported link!\n"
-                "Please send an Instagram or TikTok URL."
-            )
+        key = "unsupported_link" if re.search(r"https?://", text, re.I) else "no_links"
+        await update.effective_message.reply_text(MESSAGES[language][key])
         return
 
     retry_after = rate_limit_retry_after(user_id)
@@ -858,7 +1220,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     active_downloads[job_id] = job
     cancel_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("⛔ Cancel batch", callback_data=f"cancel:{job_id}")]
+        [InlineKeyboardButton(MESSAGES[language]["cancel_button"], callback_data=f"cancel:{job_id}")]
     ])
 
     try:
@@ -867,7 +1229,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
 
             status = await update.effective_message.reply_text(
-                f"⏳ {MESSAGES[language]['processing']}\nPlease wait.",
+                f"⏳ {MESSAGES[language]['processing']}",
                 reply_markup=cancel_markup,
             )
             folder = tempfile.mkdtemp(prefix="media_bot_")
@@ -889,10 +1251,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 if not files:
                     add_history(user_id, url, "unavailable", 0)
-                    await status.edit_text(
-                        "❌ Unable to download this media.\n"
-                        "The post may be private, unavailable, or unsupported."
-                    )
+                    await status.edit_text(f"❌ {MESSAGES[language]['no_media']}")
                     continue
 
                 deliverable_files = []
@@ -904,30 +1263,58 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else:
                         deliverable_files.append(file)
 
+                if not deliverable_files:
+                    add_history(user_id, url, "too_large", 0)
+                    await status.edit_text(f"⚠️ {MESSAGES[language]['file_too_large']}")
+                    continue
+
                 if job["cancel_event"].is_set():
                     raise DownloadCancelled("Download cancelled by user")
+                preparing_key = (
+                    "preparing" if preferences["audio_enabled"] else "preparing_media"
+                )
                 await status.edit_text(
-                    f"📤 {MESSAGES[language]['uploading'].format(count=len(deliverable_files))}",
+                    f"🛠 {MESSAGES[language][preparing_key]}",
+                    reply_markup=cancel_markup,
+                )
+                audio_files = await prepare_audio_files(
+                    deliverable_files,
+                    folder,
+                    preferences["audio_enabled"],
+                    job["cancel_event"],
+                )
+
+                if job["cancel_event"].is_set():
+                    raise DownloadCancelled("Download cancelled by user")
+                expected_uploads = len(deliverable_files) + sum(
+                    1
+                    for state, audio_file in audio_files.values()
+                    if state == "ready"
+                    and audio_file is not None
+                    and audio_file.stat().st_size <= MAX_FILE_SIZE
+                )
+                await status.edit_text(
+                    f"📤 {MESSAGES[language]['uploading'].format(count=expected_uploads)}",
                     reply_markup=cancel_markup,
                 )
                 sent_count = await send_media_files(
                     update,
                     deliverable_files,
+                    audio_files,
+                    language,
                     job["cancel_event"],
                 )
 
                 if job["cancel_event"].is_set():
                     add_history(user_id, url, "cancelled", sent_count)
                     await status.edit_text(
-                        f"⛔ {MESSAGES[language]['cancelled']} "
-                        f"({sent_count} file(s) already sent)."
+                        f"⛔ {MESSAGES[language]['cancelled_sent'].format(count=sent_count)}"
                     )
                     break
 
                 if sent_count:
                     await status.edit_text(
-                        f"✅ {MESSAGES[language]['completed']} "
-                        f"{MESSAGES[language]['upload_success'].format(count=sent_count)}"
+                        f"✅ {MESSAGES[language]['completed'].format(count=sent_count)}"
                     )
                 else:
                     await status.edit_text(
@@ -993,8 +1380,10 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled bot error", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message:
+        user = update.effective_user
+        language = get_preferences(user.id)["language"] if user else "en"
         await update.effective_message.reply_text(
-            "❌ Something went wrong. Please try again."
+            f"❌ {MESSAGES[language]['unexpected_error']}"
         )
 
 
@@ -1022,12 +1411,19 @@ async def self_ping(context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(application):
     await application.bot.set_my_commands([
-        ("start", "Welcome and main menu"),
-        ("help", "Usage help"),
-        ("quality", "Choose video quality"),
-        ("language", "Choose Tamil or English"),
-        ("history", "View download history"),
+        BotCommand("start", "Open the main menu"),
+        BotCommand("help", "How to use the bot"),
+        BotCommand("quality", "Choose quality and audio"),
+        BotCommand("language", "Choose the language"),
+        BotCommand("history", "View recent downloads"),
     ])
+    await application.bot.set_my_commands([
+        BotCommand("start", "முதன்மை பட்டியலைத் திற"),
+        BotCommand("help", "பயன்பாட்டு உதவி"),
+        BotCommand("quality", "தரம் மற்றும் ஆடியோவைத் தேர்வு"),
+        BotCommand("language", "மொழியைத் தேர்வு"),
+        BotCommand("history", "சமீபத்திய பதிவிறக்கங்கள்"),
+    ], language_code="ta")
 
     if application.job_queue is not None:
         application.job_queue.run_repeating(

@@ -1,7 +1,10 @@
 import asyncio
+import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +12,128 @@ import bot
 
 
 class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    def test_quality_keyboard_marks_current_quality_audio_and_back(self):
+        markup = bot.quality_keyboard(
+            {
+                "quality": "720",
+                "audio_enabled": False,
+            },
+            "en",
+        )
+        labels = [button.text for row in markup.inline_keyboard for button in row]
+        callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+
+        self.assertIn("✓ 720p", labels)
+        self.assertIn("Audio: Off ✓", labels)
+        self.assertEqual(callbacks[-1], "menu:home")
+
+    def test_language_catalogs_have_matching_keys_and_local_history_time(self):
+        self.assertEqual(set(bot.MESSAGES["en"]), set(bot.MESSAGES["ta"]))
+        self.assertEqual(
+            bot.format_history_time("2026-01-01 00:00:00"),
+            "01 Jan, 05:30 AM",
+        )
+
+    def test_history_includes_platform_status_local_time_and_link(self):
+        url = "https://www.instagram.com/reel/example/"
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            bot,
+            "HISTORY_DB",
+            Path(folder) / "history.sqlite3",
+        ):
+            bot.init_database()
+            bot.add_history(123, url, "success", 2)
+
+            english_history = bot.history_view(123, "en")
+            tamil_history = bot.history_view(123, "ta")
+
+        self.assertIn("Instagram", english_history)
+        self.assertIn("Completed", english_history)
+        self.assertIn(url, english_history)
+        self.assertIn("முடிந்தது", tamil_history)
+
+    def test_existing_preferences_migrate_audio_enabled_without_data_loss(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.execute(
+                    """
+                    CREATE TABLE preferences (
+                        user_id INTEGER PRIMARY KEY,
+                        language TEXT NOT NULL DEFAULT 'en',
+                        quality TEXT NOT NULL DEFAULT 'best'
+                    )
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO preferences (user_id, language, quality) "
+                    "VALUES (123, 'ta', '720')"
+                )
+
+            with patch.object(bot, "HISTORY_DB", database):
+                bot.init_database()
+                preferences = bot.get_preferences(123)
+                self.assertEqual(preferences, {
+                    "language": "ta",
+                    "quality": "720",
+                    "audio_enabled": True,
+                })
+                bot.set_preference(123, "audio_enabled", False)
+                self.assertFalse(bot.get_preferences(123)["audio_enabled"])
+
+    def test_audio_extraction_creates_mp3_and_detects_missing_track(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with_audio = root / "with_audio.mp4"
+            generated_audio = subprocess.run(
+                [
+                    bot.FFMPEG_EXECUTABLE,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=1",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-f",
+                    "mp4",
+                    str(with_audio),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(generated_audio.returncode, 0, generated_audio.stderr)
+            mp3 = bot.extract_audio_mp3(with_audio, folder, threading.Event())
+            self.assertEqual(mp3.suffix, ".mp3")
+            self.assertGreater(mp3.stat().st_size, 0)
+
+            silent_video = root / "silent.mkv"
+            generated_silent = subprocess.run(
+                [
+                    bot.FFMPEG_EXECUTABLE,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x64:d=1",
+                    "-an",
+                    "-c:v",
+                    "mpeg4",
+                    str(silent_video),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(generated_silent.returncode, 0, generated_silent.stderr)
+            with self.assertRaises(bot.NoAudioTrack):
+                bot.extract_audio_mp3(silent_video, folder, threading.Event())
+
     def test_secret_cookie_file_is_copied_into_writable_download_folder(self):
         captured_options = {}
 
