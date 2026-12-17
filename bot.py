@@ -525,7 +525,7 @@ def download_media(
 ):
     options = {
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
-        "format": "bv*+ba/b",
+        "format": "bv*+ba/b/all",
         "format_sort": (
             ["res", "vcodec:h264"]
             if quality == "best"

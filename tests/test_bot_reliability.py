@@ -209,11 +209,59 @@ class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     folder,
                     quality=quality,
                 )
-                self.assertEqual(captured_options["format"], "bv*+ba/b")
+                self.assertEqual(captured_options["format"], "bv*+ba/b/all")
                 self.assertEqual(captured_options["format_sort"], expected_sort)
 
         self.assertFalse(captured_options["restrictfilenames"])
         self.assertTrue(captured_options["windowsfilenames"])
+
+    def test_download_format_selector_accepts_instagram_photo_posts(self):
+        captured_options = {}
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                captured_options.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def extract_info(self, url, download):
+                return {}
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            bot.yt_dlp,
+            "YoutubeDL",
+            FakeYoutubeDL,
+        ):
+            bot.download_media(
+                "https://www.instagram.com/p/example/",
+                folder,
+            )
+
+        photo_format = {
+            "format_id": "image",
+            "ext": "jpg",
+            "url": "https://example.invalid/photo.jpg",
+            "vcodec": "none",
+            "acodec": "none",
+            "width": 1080,
+            "height": 1080,
+            "filesize": 100000,
+        }
+        with bot.yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            selected = list(
+                ydl.build_format_selector(captured_options["format"])({
+                    "id": "photo-post",
+                    "title": "Photo",
+                    "formats": [photo_format],
+                    "incomplete_formats": [],
+                })
+            )
+
+        self.assertEqual([item["format_id"] for item in selected], ["image"])
 
     def test_extract_keeps_links_beyond_per_message_limit(self):
         message = " ".join(
