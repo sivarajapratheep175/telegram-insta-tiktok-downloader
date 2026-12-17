@@ -176,6 +176,45 @@ class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 cookie_file.write("# writable copy\n")
             self.assertEqual(secret_cookie.read_text(encoding="utf-8"), cookie_contents)
 
+    def test_download_options_support_vertical_quality_and_unicode_titles(self):
+        captured_options = {}
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                captured_options.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def extract_info(self, url, download):
+                return {}
+
+        expected_sorts = {
+            "360": ["res:360", "vcodec:h264"],
+            "720": ["res:720", "vcodec:h264"],
+            "1080": ["res:1080", "vcodec:h264"],
+            "best": ["res", "vcodec:h264"],
+        }
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            bot.yt_dlp,
+            "YoutubeDL",
+            FakeYoutubeDL,
+        ):
+            for quality, expected_sort in expected_sorts.items():
+                bot.download_media(
+                    "https://www.tiktok.com/@user/video/1",
+                    folder,
+                    quality=quality,
+                )
+                self.assertEqual(captured_options["format"], "bv*+ba/b")
+                self.assertEqual(captured_options["format_sort"], expected_sort)
+
+        self.assertFalse(captured_options["restrictfilenames"])
+        self.assertTrue(captured_options["windowsfilenames"])
+
     def test_extract_keeps_links_beyond_per_message_limit(self):
         message = " ".join(
             f"https://www.tiktok.com/@user/video/{index}"
@@ -313,6 +352,46 @@ class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls, ["1080", "360"])
         self.assertEqual(final_size, len(b"small video"))
+
+    async def test_missing_files_retries_at_360p(self):
+        calls = []
+
+        async def fake_attempt(url, folder, quality, progress, job, status, language, job_id):
+            calls.append(quality)
+            output = Path(folder) / "video.mp4"
+            if quality == "1080":
+                return []
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"small video")
+            return [output]
+
+        class FakeStatus:
+            async def edit_text(self, *args, **kwargs):
+                return None
+
+        job = {
+            "cancel_event": threading.Event(),
+            "cancel_async": asyncio.Event(),
+            "user_cancelled": False,
+        }
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            bot,
+            "download_attempt",
+            new=fake_attempt,
+        ):
+            files = await bot.download_with_size_fallback(
+                "https://www.tiktok.com/@user/video/1",
+                folder,
+                "1080",
+                {"percent": 0},
+                job,
+                FakeStatus(),
+                "en",
+                "test-job",
+            )
+
+        self.assertEqual(calls, ["1080", "360"])
+        self.assertEqual(files[0].name, "video.mp4")
 
 
 if __name__ == "__main__":

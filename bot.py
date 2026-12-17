@@ -125,13 +125,6 @@ def run_health_server():
     server.serve_forever(poll_interval=0.5)
 
 
-QUALITY_FORMATS = {
-    "360": "bv*[height<=360]+ba/b[height<=360]/b",
-    "720": "bv*[height<=720]+ba/b[height<=720]/b",
-    "1080": "bv*[height<=1080]+ba/b[height<=1080]/b",
-    "best": "bv*+ba/b",
-}
-
 MESSAGES = {
     "en": {
         "welcome": "Hi! Send a public Instagram or TikTok link to download media.",
@@ -530,11 +523,14 @@ def download_media(
     progress: dict | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    quality_format = QUALITY_FORMATS.get(quality, QUALITY_FORMATS["best"])
     options = {
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
-        "format": quality_format,
-        "format_sort": ["res"] if quality == "best" else [f"res:{quality}", "res"],
+        "format": "bv*+ba/b",
+        "format_sort": (
+            ["res", "vcodec:h264"]
+            if quality == "best"
+            else [f"res:{quality}", "vcodec:h264"]
+        ),
         "ffmpeg_location": FFMPEG_EXECUTABLE,
         "merge_output_format": "mp4",
         "max_filesize": MAX_FILE_SIZE,
@@ -547,7 +543,8 @@ def download_media(
         "retries": 3,
         "fragment_retries": 3,
         "socket_timeout": 30,
-        "restrictfilenames": True,
+        "restrictfilenames": False,
+        "windowsfilenames": True,
         "writesubtitles": False,
         "writethumbnail": False,
         "writeinfojson": False,
@@ -879,8 +876,8 @@ async def download_with_size_fallback(
         progress["percent"] = 100
         return files
 
-    if quality != "360" and any(
-        file.stat().st_size > MAX_FILE_SIZE for file in files
+    if quality != "360" and (
+        not files or any(file.stat().st_size > MAX_FILE_SIZE for file in files)
     ):
         retry_files = await retry_at_360()
         if retry_files:
