@@ -41,11 +41,21 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 COOKIEFILE = os.getenv("COOKIEFILE", "").strip()
+if not COOKIEFILE:
+    # Render mounts Secret Files here. Support both the recommended filename and
+    # the existing filename used in the service configuration.
+    for secret_name in ("cookiefile.txt", "COOKIEFILE.txt", "COOKIFILE.txt"):
+        secret_path = Path("/etc/secrets") / secret_name
+        if secret_path.is_file():
+            COOKIEFILE = str(secret_path)
+            break
 SELF_PING_URL = os.getenv("SELF_PING_URL", "").strip()
 MAX_FILE_SIZE = 49 * 1024 * 1024
 MAX_MESSAGE_LINKS = 5
 DOWNLOAD_TIMEOUT_SECONDS = 300
-MAX_CONCURRENT_DOWNLOADS = 3
+# Instagram aggressively throttles concurrent extraction requests from a single
+# hosting IP. Keep downloads serial to avoid triggering its rate limit.
+MAX_CONCURRENT_DOWNLOADS = 1
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_REQUESTS = 5
 ALLOWED_USER_IDS = {
@@ -532,6 +542,11 @@ def download_media(
         "no_warnings": True,
         "retries": 3,
         "fragment_retries": 3,
+        "sleep_interval_requests": 1.5,
+        "retry_sleep_functions": {
+            "http": lambda attempt: min(30, 2 ** attempt),
+            "extractor": lambda attempt: min(30, 2 ** attempt),
+        },
         "socket_timeout": 30,
         "restrictfilenames": False,
         "windowsfilenames": True,
