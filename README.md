@@ -1,6 +1,6 @@
-# Telegram Instagram & TikTok Downloader
+# Telegram Instagram Video & Audio Downloader
 
-A Telegram bot that downloads public Instagram posts/reels and TikTok videos using `yt-dlp`.
+A Telegram bot that downloads public Instagram Reels and video posts using `yt-dlp`, then optionally sends a separate MP3 audio file.
 
 ## Setup
 
@@ -60,12 +60,12 @@ A Telegram bot that downloads public Instagram posts/reels and TikTok videos usi
 - `/quality` - Choose 360p, 720p, 1080p, or best available
 - `/language` - Switch between Tamil and English
 - `/history` - View recent download results
-- Send a public Instagram or TikTok URL
+- Send a public Instagram Reel or video-post URL
 - Up to 5 URLs can be processed in one message
 
-The Quality menu also toggles separate MP3 audio delivery (on by default). For each downloaded video, the bot extracts audio from that same file with the bundled FFmpeg binary and sends the video followed by its MP3. Instagram photo posts and carousel photos are sent as images; each carousel video gets its own audio extraction. Missing audio tracks or MP3s over Telegram's 49 MB limit are reported without blocking video delivery.
+The Quality menu also toggles separate MP3 audio delivery (on by default). For each downloaded video, the bot extracts audio from that same file with the bundled FFmpeg binary and sends the video followed by its MP3. Missing audio tracks or MP3s over Telegram's 49 MB limit are reported without blocking video delivery.
 
-The bot reports download progress, downloads Instagram carousel entries when the extractor exposes them, and records local download history in `bot_history.sqlite3` with Asia/Colombo timestamps. Telegram limits each upload to 49 MB. Private or restricted posts may require a valid `COOKIEFILE`. Watermark-free TikTok output is used only when the extractor provides that format.
+The bot reports download progress and records local download history in `bot_history.sqlite3` with Asia/Colombo timestamps. Telegram limits each upload to 49 MB. Private or restricted posts may require a valid `COOKIEFILE`.
 
 The bot limits concurrent downloads, applies a per-user request limit, and stops stalled downloads after five minutes. Logs are written to `bot.log` with automatic rotation.
 

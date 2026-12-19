@@ -24,7 +24,6 @@ import imageio_ffmpeg
 from dotenv import load_dotenv
 from telegram import (
     Update,
-    InputMediaPhoto,
     BotCommand,
 )
 from telegram.error import BadRequest, NetworkError, TelegramError
@@ -86,20 +85,13 @@ SUPPORTED_DOMAINS = (
     "instagram.com",
     "www.instagram.com",
     "m.instagram.com",
-    "tiktok.com",
-    "www.tiktok.com",
-    "m.tiktok.com",
-    "vm.tiktok.com",
-    "vt.tiktok.com",
 )
 
 MEDIA_EXTENSIONS = {
     ".mp4", ".mkv", ".webm", ".mov",
-    ".jpg", ".jpeg", ".png", ".webp",
     ".mp3", ".m4a"
 }
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov"}
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 logger = logging.getLogger("media_downloader_bot")
 
@@ -127,7 +119,7 @@ def run_health_server():
 
 MESSAGES = {
     "en": {
-        "welcome": "Hi! Send a public Instagram or TikTok link to download media.",
+        "welcome": "Hi! Send a public Instagram video or Reel link to download the video and audio.",
         "home_quality": "🎞 Quality",
         "home_language": "🌐 Language",
         "home_history": "📊 History",
@@ -152,11 +144,11 @@ MESSAGES = {
         "uploading": "Uploading {count} file(s)...",
         "completed": "Done! Sent {count} file(s).",
         "no_media": "No downloadable media was found. Check that the public link opens in your browser.",
-        "no_links": "Send a public Instagram or TikTok link to download media.",
-        "unsupported_link": "That link is not from Instagram or TikTok. Send a supported public link.",
+        "no_links": "Send a public Instagram video or Reel link.",
+        "unsupported_link": "That is not an Instagram link. Send a public Instagram video or Reel link.",
         "private": "This post appears private or login-restricted. Try a public post, or configure valid cookies and restrict bot access.",
         "deleted": "This post may have been deleted or is unavailable. Check that the link opens in your browser.",
-        "unsupported": "This media format is not supported. Try a public Reel, post, or TikTok video.",
+        "unsupported": "This media format is not supported. Send a public Instagram Reel or video post.",
         "timeout": "The download took too long. Try a shorter video or lower quality.",
         "platform_busy": "The platform is rate-limiting requests. Wait a little and try again.",
         "failed": "Couldn't download this media. Check the link in your browser and try again.",
@@ -189,15 +181,15 @@ MESSAGES = {
         "unauthorized": "This bot is not available for your account.",
         "cancel_inactive": "This download is no longer active.",
         "help_text": (
-            "Send a public Instagram or TikTok link. The bot supports Reels, posts, "
-            "carousels and TikTok videos.\n\n"
+            "Send a public Instagram Reel or video-post link. The bot sends the video "
+            "and can also extract its audio as an MP3.\n\n"
             "Use Quality to choose 360p, 720p, 1080p or Best. Audio extraction can "
             "be turned on or off there. Each Telegram upload must be 49 MB or less. "
             "Private or restricted posts may not be available."
         ),
     },
     "ta": {
-        "welcome": "வணக்கம்! பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பி மீடியாவைப் பதிவிறக்கவும்.",
+        "welcome": "வணக்கம்! வீடியோ மற்றும் ஆடியோ பதிவிறக்க பொதுவான Instagram Reel அல்லது வீடியோ இணைப்பை அனுப்பவும்.",
         "home_quality": "🎞 தரம்",
         "home_language": "🌐 மொழி",
         "home_history": "📊 வரலாறு",
@@ -222,11 +214,11 @@ MESSAGES = {
         "uploading": "{count} கோப்புகள் அனுப்பப்படுகின்றன...",
         "completed": "முடிந்தது! {count} கோப்புகள் அனுப்பப்பட்டன.",
         "no_media": "பதிவிறக்கக்கூடிய மீடியா கிடைக்கவில்லை. பொதுவான இணைப்பு browser-ல் திறக்கிறதா பார்க்கவும்.",
-        "no_links": "பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பவும்.",
-        "unsupported_link": "இந்த இணைப்பு Instagram அல்லது TikTok-ஐச் சேர்ந்ததல்ல. ஆதரிக்கப்படும் பொதுவான இணைப்பை அனுப்பவும்.",
+        "no_links": "பொதுவான Instagram Reel அல்லது வீடியோ இணைப்பை அனுப்பவும்.",
+        "unsupported_link": "இந்த இணைப்பு Instagram-ஐச் சேர்ந்ததல்ல. பொதுவான Instagram Reel அல்லது வீடியோ இணைப்பை அனுப்பவும்.",
         "private": "இந்த பதிவு தனிப்பட்டதாகவோ உள்நுழைவு தேவைப்படுவதாகவோ இருக்கலாம். பொதுப் பதிவை முயற்சிக்கவும் அல்லது சரியான cookies அமைக்கவும்.",
         "deleted": "இந்த பதிவு நீக்கப்பட்டிருக்கலாம் அல்லது கிடைக்கவில்லை. இணைப்பு browser-ல் திறக்கிறதா பார்க்கவும்.",
-        "unsupported": "இந்த மீடியா வடிவம் ஆதரிக்கப்படவில்லை. பொதுவான Reel, post அல்லது TikTok வீடியோவை முயற்சிக்கவும்.",
+        "unsupported": "இந்த மீடியா வடிவம் ஆதரிக்கப்படவில்லை. பொதுவான Instagram Reel அல்லது வீடியோ post-ஐ முயற்சிக்கவும்.",
         "timeout": "பதிவிறக்கத்திற்கு அதிக நேரம் ஆனது. குறுகிய வீடியோ அல்லது குறைந்த தரத்தை முயற்சிக்கவும்.",
         "platform_busy": "தளம் கோரிக்கைகளை கட்டுப்படுத்துகிறது. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.",
         "failed": "மீடியாவைப் பதிவிறக்க முடியவில்லை. இணைப்பை browser-ல் சரிபார்த்து மீண்டும் முயற்சிக்கவும்.",
@@ -259,8 +251,8 @@ MESSAGES = {
         "unauthorized": "இந்த bot உங்கள் கணக்கிற்கு அனுமதிக்கப்படவில்லை.",
         "cancel_inactive": "இந்த பதிவிறக்கம் இனி செயலில் இல்லை.",
         "help_text": (
-            "பொதுவான Instagram அல்லது TikTok இணைப்பை அனுப்பவும். Reels, posts, "
-            "carousels மற்றும் TikTok வீடியோக்கள் ஆதரிக்கப்படுகின்றன.\n\n"
+            "பொதுவான Instagram Reel அல்லது வீடியோ post இணைப்பை அனுப்பவும். Bot வீடியோவை "
+            "அனுப்பி, விரும்பினால் MP3 ஆடியோவையும் எடுக்கிறது.\n\n"
             "தரம் பகுதியில் 360p, 720p, 1080p அல்லது Best தேர்வு செய்யலாம்; "
             "ஆடியோ எடுப்பதையும் அங்கே இயக்க/முடக்கலாம். ஒவ்வொரு கோப்பும் "
             "Telegram-ன் 49 MB வரம்புக்குள் இருக்க வேண்டும். தனிப்பட்ட பதிவுகள் "
@@ -352,7 +344,7 @@ def set_preference(user_id: int, name: str, value: str | bool):
 
 
 def add_history(user_id: int, url: str, status: str, file_count: int = 0):
-    platform = "Instagram" if "instagram.com" in url else "TikTok"
+    platform = "Instagram"
     with closing(sqlite3.connect(HISTORY_DB)) as connection, connection:
         connection.execute("PRAGMA busy_timeout=5000")
         connection.execute(
@@ -497,15 +489,13 @@ def is_supported_url(url: str) -> bool:
             return False
         domain = (parsed.hostname or "").lower()
         # Allow valid platform subdomains but never lookalike domains.
-        return any(domain == item or domain.endswith(f".{item}") for item in (
-            "instagram.com", "tiktok.com"
-        ))
+        return domain == "instagram.com" or domain.endswith(".instagram.com")
     except Exception:
         return False
 
 
 def extract_supported_urls(text: str):
-    candidates = re.findall(r"(?:https?://)?(?:www\.|m\.|vm\.|vt\.)?(?:instagram\.com|tiktok\.com)/[^\s]+", text, re.I)
+    candidates = re.findall(r"(?:https?://)?(?:www\.|m\.)?instagram\.com/[^\s]+", text, re.I)
     urls = []
     for candidate in candidates:
         candidate = candidate.rstrip(".,)!]}>")
@@ -525,7 +515,7 @@ def download_media(
 ):
     options = {
         "outtmpl": str(Path(folder) / "%(title).80s_%(autonumber)s.%(ext)s"),
-        "format": "bv*+ba/b/all",
+        "format": "bv*+ba/bv*",
         "format_sort": (
             ["res", "vcodec:h264"]
             if quality == "best"
@@ -1026,76 +1016,6 @@ async def send_media_files(
         file = files[index]
         suffix = file.suffix.lower()
         title = media_title(file)
-
-        if suffix in IMAGE_EXTENSIONS:
-            photo_batch = []
-            while (
-                index < len(files)
-                and len(photo_batch) < 10
-                and files[index].suffix.lower() in IMAGE_EXTENSIONS
-            ):
-                photo_batch.append(files[index])
-                index += 1
-            for photo in photo_batch:
-                if photo.stat().st_size > MAX_FILE_SIZE:
-                    await update.effective_message.reply_text(messages["file_too_large"])
-            photo_batch = [
-                photo for photo in photo_batch
-                if photo.stat().st_size <= MAX_FILE_SIZE
-            ]
-            if not photo_batch:
-                continue
-            if len(photo_batch) > 1:
-                handles = []
-                try:
-                    media = []
-                    for photo in photo_batch:
-                        handle = photo.open("rb")
-                        handles.append(handle)
-                        media.append(InputMediaPhoto(handle))
-                    await update.effective_message.reply_media_group(media=media)
-                    sent_count += len(photo_batch)
-                except (BadRequest, NetworkError, TelegramError) as error:
-                    logger.warning("Could not send photo album: %s", error)
-                    for photo in photo_batch:
-                        if cancel_event.is_set():
-                            break
-                        try:
-                            with photo.open("rb") as handle:
-                                await update.effective_message.reply_photo(photo=handle)
-                            sent_count += 1
-                        except (BadRequest, NetworkError, TelegramError):
-                            try:
-                                with photo.open("rb") as handle:
-                                    await update.effective_message.reply_document(document=handle)
-                                sent_count += 1
-                            except (BadRequest, NetworkError, TelegramError) as send_error:
-                                logger.warning("Could not send photo %s: %s", photo.name, send_error)
-                                await update.effective_message.reply_text(
-                                    messages["photo_upload_failed"].format(
-                                        title=media_title(photo)
-                                    )
-                                )
-                finally:
-                    for handle in handles:
-                        handle.close()
-            else:
-                photo = photo_batch[0]
-                try:
-                    with photo.open("rb") as handle:
-                        await update.effective_message.reply_photo(photo=handle)
-                    sent_count += 1
-                except (BadRequest, NetworkError, TelegramError) as error:
-                    logger.warning("Could not send photo %s: %s", photo.name, error)
-                    try:
-                        with photo.open("rb") as handle:
-                            await update.effective_message.reply_document(document=handle)
-                        sent_count += 1
-                    except (BadRequest, NetworkError, TelegramError):
-                        await update.effective_message.reply_text(
-                            messages["photo_upload_failed"].format(title=title)
-                        )
-            continue
 
         index += 1
         if suffix in VIDEO_EXTENSIONS:

@@ -209,13 +209,13 @@ class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
                     folder,
                     quality=quality,
                 )
-                self.assertEqual(captured_options["format"], "bv*+ba/b/all")
+                self.assertEqual(captured_options["format"], "bv*+ba/bv*")
                 self.assertEqual(captured_options["format_sort"], expected_sort)
 
         self.assertFalse(captured_options["restrictfilenames"])
         self.assertTrue(captured_options["windowsfilenames"])
 
-    def test_download_format_selector_accepts_instagram_photo_posts(self):
+    def test_download_format_selector_rejects_instagram_photo_posts(self):
         captured_options = {}
 
         class FakeYoutubeDL:
@@ -261,11 +261,11 @@ class DownloadReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 })
             )
 
-        self.assertEqual([item["format_id"] for item in selected], ["image"])
+        self.assertEqual([item["format_id"] for item in selected], [])
 
     def test_extract_keeps_links_beyond_per_message_limit(self):
         message = " ".join(
-            f"https://www.tiktok.com/@user/video/{index}"
+            f"https://www.instagram.com/reel/video{index}/"
             for index in range(7)
         )
 
